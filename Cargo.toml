@@ -1,0 +1,26 @@
+[package]
+name = "forn"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight GPU-accelerated native Wayland terminal powered by libghostty-vt and Lua"
+license = "MIT"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+calloop = { version = "0.14", features = ["signals"] }
+calloop-wayland-source = "0.4"
+fontdb = "0.24"
+libc = "0.2"
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", features = ["kitty-graphics", "png"] }
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+raw-window-handle = "0.6"
+smithay-client-toolkit = { version = "0.21", features = ["calloop", "system", "xkbcommon"] }
+swash = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

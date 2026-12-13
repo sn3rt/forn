@@ -1,0 +1,87 @@
+-- Example configuration for forn (~/.config/forn/init.lua)
+--
+-- Registration style: assign settings onto `forn`, register behaviour on
+-- `forn.keys` / `forn.on.*`, and return nothing. Any setting left unmentioned
+-- keeps its default.
+
+local forn = require("forn")
+
+---------------------------------------------------------------------- settings
+
+forn.font = {
+  family = "JetBrains Mono",
+  fallback = { "DejaVu Sans Mono", "Noto Color Emoji" },
+  size = 13.0,
+  line_height = 1.15,
+}
+
+forn.window = {
+  title = "forn",
+  cols = 100,
+  rows = 30,
+  padding = 8,
+  opacity = 1.0,
+}
+
+forn.cursor = {
+  style = "block", -- "block" | "bar" | "underline"
+  blink = false,
+}
+
+forn.scrollback = 10000
+
+forn.colors = {
+  foreground = "#c0caf5",
+  background = "#1a1b26",
+  cursor = "#c0caf5",
+  cursor_text = "#1a1b26",
+  selection_bg = "#33467c",
+  palette = {
+    [0] = "#15161e",
+    [1] = "#f7768e",
+    [2] = "#9ece6a",
+    [3] = "#e0af68",
+    [4] = "#7aa2f7",
+    [5] = "#bb9af7",
+    [6] = "#7dcfff",
+    [7] = "#a9b1d6",
+    [8] = "#414868",
+    [9] = "#f7768e",
+    [10] = "#9ece6a",
+    [11] = "#e0af68",
+    [12] = "#7aa2f7",
+    [13] = "#bb9af7",
+    [14] = "#7dcfff",
+    [15] = "#c0caf5",
+  },
+}
+
+------------------------------------------------------------------ keybindings
+
+-- Keyed registration is idempotent; assigning `false` unbinds a default.
+forn.keys["ctrl+shift+c"] = forn.action.copy()
+forn.keys["ctrl+shift+v"] = forn.action.paste()
+forn.keys["ctrl+shift+r"] = forn.action.reload()
+forn.keys["ctrl+shift+equal"] = forn.action.font_size(1.0)
+forn.keys["ctrl+shift+minus"] = forn.action.font_size(-1.0)
+forn.keys["ctrl+shift+0"] = forn.action.font_reset()
+forn.keys["shift+pageup"] = forn.action.scroll_page_up()
+forn.keys["shift+pagedown"] = forn.action.scroll_page_down()
+
+-- Custom Lua keybinding using `forn.live` (the same surface future remote
+-- socket clients will call into):
+forn.keys["ctrl+shift+o"] = function(live)
+  local w = live.window()
+  live.set_opacity(w.opacity < 0.99 and 1.0 or 0.90)
+end
+
+------------------------------------------------------------------------ hooks
+
+-- Repeatable event handlers. One raising does not stop the others.
+forn.on.bell(function()
+  -- e.g. trigger visual feedback or log
+end)
+
+forn.on.title(function(_ev)
+  -- `_ev.title` carries the updated OSC title
+end)

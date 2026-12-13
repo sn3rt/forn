@@ -1,0 +1,311 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Linear/sRGB 8-bit RGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn parse_hex(s: &str) -> Result<Self, String> {
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if hex.len() != 6 {
+            return Err(format!("invalid hex color '{s}' (expected #RRGGBB)"));
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16)
+            .map_err(|_| format!("invalid hex color '{s}'"))?;
+        let g = u8::from_str_radix(&hex[2..4], 16)
+            .map_err(|_| format!("invalid hex color '{s}'"))?;
+        let b = u8::from_str_radix(&hex[4..6], 16)
+            .map_err(|_| format!("invalid hex color '{s}'"))?;
+        Ok(Self { r, g, b })
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+
+    pub fn to_f32_rgba(self, alpha: f32) -> [f32; 4] {
+        [
+            self.r as f32 / 255.0,
+            self.g as f32 / 255.0,
+            self.b as f32 / 255.0,
+            alpha,
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FontConfig {
+    pub family: String,
+    pub fallback: Vec<String>,
+    pub size: f32,
+    pub line_height: f32,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            family: "monospace".to_string(),
+            fallback: vec![
+                "JetBrains Mono".to_string(),
+                "DejaVu Sans Mono".to_string(),
+                "Noto Color Emoji".to_string(),
+            ],
+            size: 13.0,
+            line_height: 1.15,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ColorConfig {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub cursor_text: Rgb,
+    pub selection_bg: Rgb,
+    pub selection_fg: Option<Rgb>,
+    pub palette: [Rgb; 16],
+}
+
+impl Default for ColorConfig {
+    fn default() -> Self {
+        // Clean dark palette (Tokyo Night inspired).
+        Self {
+            foreground: Rgb::new(0xc0, 0xca, 0xf5),
+            background: Rgb::new(0x1a, 0x1b, 0x26),
+            cursor: Rgb::new(0xc0, 0xca, 0xf5),
+            cursor_text: Rgb::new(0x1a, 0x1b, 0x26),
+            selection_bg: Rgb::new(0x33, 0x46, 0x7c),
+            selection_fg: None,
+            palette: [
+                Rgb::new(0x15, 0x16, 0x1e), // 0 black
+                Rgb::new(0xf7, 0x76, 0x8e), // 1 red
+                Rgb::new(0x9e, 0xce, 0x6a), // 2 green
+                Rgb::new(0xe0, 0xaf, 0x68), // 3 yellow
+                Rgb::new(0x7a, 0xa2, 0xf7), // 4 blue
+                Rgb::new(0xbb, 0x9a, 0xf7), // 5 magenta
+                Rgb::new(0x7d, 0xcf, 0xff), // 6 cyan
+                Rgb::new(0xa9, 0xb1, 0xd6), // 7 white
+                Rgb::new(0x41, 0x48, 0x68), // 8 bright black
+                Rgb::new(0xf7, 0x76, 0x8e), // 9 bright red
+                Rgb::new(0x9e, 0xce, 0x6a), // 10 bright green
+                Rgb::new(0xe0, 0xaf, 0x68), // 11 bright yellow
+                Rgb::new(0x7a, 0xa2, 0xf7), // 12 bright blue
+                Rgb::new(0xbb, 0x9a, 0xf7), // 13 bright magenta
+                Rgb::new(0x7d, 0xcf, 0xff), // 14 bright cyan
+                Rgb::new(0xc0, 0xca, 0xf5), // 15 bright white
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorConfig {
+    pub style: CursorShape,
+    pub blink: bool,
+}
+
+impl Default for CursorConfig {
+    fn default() -> Self {
+        Self {
+            style: CursorShape::Block,
+            blink: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowConfig {
+    pub title: String,
+    pub app_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub padding_x: u32,
+    pub padding_y: u32,
+    pub opacity: f32,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "forn".to_string(),
+            app_id: "forn".to_string(),
+            cols: 100,
+            rows: 30,
+            padding_x: 8,
+            padding_y: 8,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShellConfig {
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub working_directory: Option<PathBuf>,
+}
+
+/// Built-in terminal actions bindable from Lua (`forn.action.*`) or custom Lua functions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Copy,
+    Paste,
+    ReloadConfig,
+    Quit,
+    FontSizeDelta(f32),
+    FontSizeReset,
+    ScrollLines(isize),
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollBottom,
+    SendText(String),
+    LuaCallback(String),
+}
+
+/// Canonical modifier flags for keybinding lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct KeyMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeyCombo {
+    pub mods: KeyMods,
+    /// Lowercase canonical key name (e.g. "c", "v", "equal", "minus", "pageup", "f5").
+    pub key: String,
+}
+
+impl KeyCombo {
+    /// Parse a human-readable keybinding like `"ctrl+shift+c"` or `"super+equal"`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut mods = KeyMods::default();
+        let mut key: Option<String> = None;
+
+        for raw in spec.split('+') {
+            let part = raw.trim().to_ascii_lowercase();
+            if part.is_empty() {
+                continue;
+            }
+            match part.as_str() {
+                "ctrl" | "control" => mods.ctrl = true,
+                "alt" | "meta" => mods.alt = true,
+                "shift" => mods.shift = true,
+                "super" | "logo" | "win" | "cmd" => mods.super_key = true,
+                other => {
+                    if key.is_some() {
+                        return Err(format!("invalid key combo '{spec}': multiple keys"));
+                    }
+                    key = Some(normalize_key_name(other));
+                }
+            }
+        }
+
+        let key = key.ok_or_else(|| format!("invalid key combo '{spec}': missing key"))?;
+        Ok(Self { mods, key })
+    }
+}
+
+pub fn normalize_key_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "+" | "plus" => "plus".to_string(),
+        "=" | "equal" => "equal".to_string(),
+        "-" | "minus" => "minus".to_string(),
+        "page_up" | "pageup" | "prior" => "pageup".to_string(),
+        "page_down" | "pagedown" | "next" => "pagedown".to_string(),
+        "return" | "enter" => "enter".to_string(),
+        "esc" | "escape" => "escape".to_string(),
+        "space" | " " => "space".to_string(),
+        "bs" | "backspace" => "backspace".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub font: FontConfig,
+    pub colors: ColorConfig,
+    pub cursor: CursorConfig,
+    pub window: WindowConfig,
+    pub shell: ShellConfig,
+    pub scrollback: usize,
+    pub kitty_graphics_limit: usize,
+    pub keys: HashMap<KeyCombo, Action>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut keys = HashMap::new();
+        let defaults = [
+            ("ctrl+shift+c", Action::Copy),
+            ("ctrl+shift+v", Action::Paste),
+            ("ctrl+shift+r", Action::ReloadConfig),
+            ("ctrl+shift+equal", Action::FontSizeDelta(1.0)),
+            ("ctrl+shift+plus", Action::FontSizeDelta(1.0)),
+            ("ctrl+shift+minus", Action::FontSizeDelta(-1.0)),
+            ("ctrl+shift+0", Action::FontSizeReset),
+            ("shift+pageup", Action::ScrollPageUp),
+            ("shift+pagedown", Action::ScrollPageDown),
+        ];
+        for (spec, action) in defaults {
+            if let Ok(combo) = KeyCombo::parse(spec) {
+                keys.insert(combo, action);
+            }
+        }
+
+        Self {
+            font: FontConfig::default(),
+            colors: ColorConfig::default(),
+            cursor: CursorConfig::default(),
+            window: WindowConfig::default(),
+            shell: ShellConfig::default(),
+            scrollback: 10_000,
+            kitty_graphics_limit: 64 * 1024 * 1024, // 64 MiB
+            keys,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_colors() {
+        assert_eq!(Rgb::parse_hex("#1a1b26").unwrap(), Rgb::new(0x1a, 0x1b, 0x26));
+        assert_eq!(Rgb::parse_hex("ff0080").unwrap(), Rgb::new(255, 0, 128));
+        assert!(Rgb::parse_hex("#fff").is_err());
+        assert!(Rgb::parse_hex("#zzzzzz").is_err());
+    }
+
+    #[test]
+    fn parses_key_combos() {
+        let c = KeyCombo::parse("Ctrl+Shift+C").unwrap();
+        assert!(c.mods.ctrl && c.mods.shift && !c.mods.alt);
+        assert_eq!(c.key, "c");
+
+        let p = KeyCombo::parse("shift+page_up").unwrap();
+        assert!(p.mods.shift);
+        assert_eq!(p.key, "pageup");
+    }
+}
