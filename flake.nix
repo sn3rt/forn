@@ -80,14 +80,23 @@
         ];
 
         nixglPkgs = import "${nixgl}/default.nix" { inherit pkgs; };
+        mesaLvpIcd = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json";
 
         # Pure, instant Vulkan wrapper:
+        # - FORN_SOFTWARE_VULKAN=1: forces Mesa Lavapipe (best reliability over waypipe/SSH).
         # - On NixOS (/run/opengl-driver): runs directly.
         # - On non-NixOS with host NVIDIA Vulkan ICD: links only host lib*nvidia* libs
-        #   (avoiding host libc/glibc conflicts) alongside Nix Vulkan/Wayland libs.
+        #   (avoiding host libc/glibc conflicts) alongside Nix Vulkan/Wayland libs + Lavapipe fallback.
         # - On non-NixOS Intel/AMD: delegates to nixVulkanIntel.
         nixVulkan = pkgs.writeShellScriptBin "nixVulkan" ''
           set -euo pipefail
+          if [ "''${FORN_SOFTWARE_VULKAN:-0}" = "1" ]; then
+            export VK_DRIVER_FILES="${mesaLvpIcd}"
+            export VK_ICD_FILENAMES="${mesaLvpIcd}"
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath guiLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            exec "$@"
+          fi
+
           if [ -d /run/opengl-driver/lib ]; then
             export LD_LIBRARY_PATH="/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             exec "$@"
@@ -103,8 +112,8 @@
                 [ -e "$lib" ] && ln -sf "$lib" "$cache_dir/"
               done
             done
-            export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json"
-            export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/nvidia_icd.json"
+            export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json:${mesaLvpIcd}"
+            export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/nvidia_icd.json:${mesaLvpIcd}"
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nvidiaIcdDeps}:$cache_dir''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             exec "$@"
           fi

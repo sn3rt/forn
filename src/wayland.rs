@@ -46,8 +46,13 @@ use crate::term::{MouseInput, Term, TermEffect};
 const DOUBLE_CLICK_MS: u128 = 350;
 
 pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
-    let conn = Connection::connect_to_env()
-        .map_err(|e| format!("failed to connect to Wayland display: {e}"))?;
+    let conn = Connection::connect_to_env().map_err(|e| {
+        let wd = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "<unset>".into());
+        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "<unset>".into());
+        format!(
+            "failed to connect to Wayland display (WAYLAND_DISPLAY={wd}, XDG_RUNTIME_DIR={xdg}): {e}"
+        )
+    })?;
 
     let (globals, event_queue) = registry_queue_init::<AppState>(&conn)
         .map_err(|e| format!("failed to initialize Wayland registry: {e}"))?;

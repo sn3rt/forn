@@ -343,8 +343,14 @@ impl Term {
             .set_mods(to_vt_mods(mods));
         if let Some(t) = utf8
             && !t.is_empty()
+            && !t.chars().all(|c| c.is_control())
         {
             ev.set_utf8(Some(t));
+            // When Shift produced printable text (e.g. 'A', '!') without Ctrl/Alt/Super,
+            // mark Shift as consumed so libghostty-vt emits the text cleanly.
+            if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
+                ev.set_consumed_mods(key::Mods::SHIFT);
+            }
         }
         if let Some(cp) = unshifted_cp {
             ev.set_unshifted_codepoint(cp);
@@ -827,7 +833,7 @@ mod tests {
         assert_eq!(term.encode_focus(true), b"\x1b[I");
         assert_eq!(term.encode_focus(false), b"\x1b[O");
 
-        // Ctrl+C encodes to ETX (0x03).
+        // Ctrl+C encodes to ETX (0x03) both with utf8=None and with xkbcommon's utf8="\x03".
         let encoded = term.encode_key(
             key::Key::C,
             KeyMods { ctrl: true, ..Default::default() },
@@ -836,5 +842,56 @@ mod tests {
             key::Action::Press,
         );
         assert_eq!(encoded, vec![0x03]);
+
+        let encoded_with_ctrl_utf8 = term.encode_key(
+            key::Key::C,
+            KeyMods { ctrl: true, ..Default::default() },
+            Some("\x03"),
+            Some('c'),
+            key::Action::Press,
+        );
+        assert_eq!(encoded_with_ctrl_utf8, vec![0x03]);
+
+        // Ctrl+D, Enter, Backspace, Shift+A, Shift+1 (!) with xkbcommon-style utf8.
+        assert_eq!(
+            term.encode_key(
+                key::Key::D,
+                KeyMods { ctrl: true, ..Default::default() },
+                Some("\x04"),
+                Some('d'),
+                key::Action::Press,
+            ),
+            vec![0x04]
+        );
+        assert_eq!(
+            term.encode_key(
+                key::Key::Enter,
+                KeyMods::default(),
+                Some("\r"),
+                Some('\r'),
+                key::Action::Press,
+            ),
+            b"\r"
+        );
+        assert_eq!(
+            term.encode_key(
+                key::Key::A,
+                KeyMods { shift: true, ..Default::default() },
+                Some("A"),
+                Some('a'),
+                key::Action::Press,
+            ),
+            b"A"
+        );
+        assert_eq!(
+            term.encode_key(
+                key::Key::Digit1,
+                KeyMods { shift: true, ..Default::default() },
+                Some("!"),
+                Some('1'),
+                key::Action::Press,
+            ),
+            b"!"
+        );
     }
 }

@@ -103,12 +103,33 @@ impl Renderer {
                 .map_err(|e| format!("failed to create wgpu wayland surface: {e}"))?
         };
 
-        let adapter = pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
+        let force_sw = std::env::var("FORN_SOFTWARE_VULKAN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let adapter = if force_sw {
+            pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+        } else {
+            pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .or_else(|_| {
+                pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                }))
+            })
+        }
         .map_err(|e| format!("no compatible Vulkan GPU adapter found: {e}"))?;
 
         let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {

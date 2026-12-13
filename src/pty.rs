@@ -99,7 +99,10 @@ impl Pty {
                     libc::close(slave_fd);
                 }
 
-                // Reset default signal handlers inherited from parent.
+                // Unblock all signals and reset default signal handlers inherited from parent.
+                let mut empty_set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty_set);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty_set, std::ptr::null_mut());
                 for sig in [
                     libc::SIGCHLD,
                     libc::SIGHUP,
@@ -370,5 +373,27 @@ mod tests {
 
         let text = String::from_utf8_lossy(&collected);
         assert!(text.contains("hello-forn"), "unexpected output: {text:?}");
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_cat_in_pty() {
+        let shell = ShellConfig {
+            program: Some("/bin/cat".to_string()),
+            ..Default::default()
+        };
+        let mut pty = Pty::spawn(&shell, 80, 24, 8, 16).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        pty.write(&[0x03]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = None;
+        while Instant::now() < deadline {
+            if let Some(code) = pty.try_wait() {
+                exited = Some(code);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(exited.is_some(), "cat did not exit after receiving 0x03 (Ctrl+C)");
     }
 }
