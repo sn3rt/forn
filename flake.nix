@@ -134,9 +134,34 @@
             pkgs.pkg-config
             pkgs.clang
             pkgs.mold
+            pkgs.copyDesktopItems
           ];
 
           buildInputs = [ ghosttyLib ] ++ guiLibs;
+
+          desktopItems = [
+            (pkgs.makeDesktopItem {
+              name = "forn";
+              desktopName = "forn";
+              genericName = "Terminal emulator";
+              comment = "Lightweight GPU-accelerated native Wayland terminal";
+              exec = "forn";
+              icon = "utilities-terminal";
+              terminal = false;
+              type = "Application";
+              categories = [
+                "System"
+                "TerminalEmulator"
+              ];
+              keywords = [
+                "terminal"
+                "shell"
+                "console"
+                "wayland"
+              ];
+              startupWMClass = "forn";
+            })
+          ];
 
           # wgpu (ash) loads libvulkan.so.1 via dlopen rather than DT_NEEDED, so
           # Nix's shrinkRpath strips vulkan-loader from RUNPATH during fixupPhase.
