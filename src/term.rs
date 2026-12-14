@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Once;
 
@@ -15,6 +15,7 @@ use libghostty_vt::{
     mouse,
     point::{Coordinate, Point},
     render::{CellIterator, Dirty, ImageIterator, ImageLayer, ImageProtocol, RenderState, RowIterator},
+    report::{ColorScheme, SizeReportSize},
     screen::CellWide,
     sys,
     terminal::{CursorStyle, ScrollViewport},
@@ -37,12 +38,30 @@ fn ensure_sys_initialized() {
 pub enum TermEffect {
     PtyWrite(Vec<u8>),
     TitleChanged(String),
+    PwdChanged(String),
     Bell,
     ClipboardWrite(String),
 }
 
+/// Output format for `Term::screen_text` (matches `hexe`'s `screen_text` verb).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenFormat {
+    Vt,
+    Plain,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SharedTermInfo {
+    cols: u16,
+    rows: u16,
+    cell_w: u32,
+    cell_h: u32,
+    is_dark: bool,
+}
+
 struct EffectCollector {
     queue: Rc<RefCell<Vec<TermEffect>>>,
+    info: Rc<Cell<SharedTermInfo>>,
 }
 
 impl effect::OnPtyWrite for EffectCollector {
@@ -65,6 +84,67 @@ impl effect::OnTitleChanged for EffectCollector {
             let title = String::from_utf8_lossy(bytes).into_owned();
             self.queue.borrow_mut().push(TermEffect::TitleChanged(title));
         }
+    }
+}
+
+impl effect::OnPwdChanged for EffectCollector {
+    fn on_pwd_changed(&mut self, terminal: &Terminal<'_>) {
+        if let Ok(bytes) = terminal.pwd() {
+            let pwd = String::from_utf8_lossy(bytes).into_owned();
+            self.queue.borrow_mut().push(TermEffect::PwdChanged(pwd));
+        }
+    }
+}
+
+impl effect::OnSize for EffectCollector {
+    fn on_size(&mut self, _terminal: &Terminal<'_>) -> Option<SizeReportSize> {
+        let info = self.info.get();
+        Some(SizeReportSize {
+            rows: info.rows,
+            columns: info.cols,
+            cell_width: info.cell_w,
+            cell_height: info.cell_h,
+        })
+    }
+}
+
+impl effect::OnColorScheme for EffectCollector {
+    fn on_color_scheme(&mut self, _terminal: &Terminal<'_>) -> Option<ColorScheme> {
+        if self.info.get().is_dark {
+            Some(ColorScheme::Dark)
+        } else {
+            Some(ColorScheme::Light)
+        }
+    }
+}
+
+impl effect::OnDeviceAttributes for EffectCollector {
+    fn on_device_attributes(
+        &mut self,
+        _terminal: &Terminal<'_>,
+    ) -> Option<effect::DeviceAttributes> {
+        const FEATURES: [effect::DeviceAttributeFeature; 2] = [
+            effect::DeviceAttributeFeature::ANSI_COLOR,
+            effect::DeviceAttributeFeature::CLIPBOARD,
+        ];
+        Some(effect::DeviceAttributes {
+            primary: effect::PrimaryDeviceAttributes::new(
+                effect::ConformanceLevel::VT220,
+                &FEATURES,
+            ),
+            secondary: effect::SecondaryDeviceAttributes {
+                device_type: effect::DeviceType::VT220,
+                firmware_version: 0,
+                rom_cartridge: 0,
+            },
+            tertiary: effect::TertiaryDeviceAttributes::default(),
+        })
+    }
+}
+
+impl effect::OnXtversion for EffectCollector {
+    fn on_xtversion<'t>(&mut self, _terminal: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(concat!("forn ", env!("CARGO_PKG_VERSION")).as_bytes())
     }
 }
 
@@ -190,6 +270,7 @@ pub struct Term {
     key_encoder: key::Encoder<'static>,
     mouse_encoder: mouse::Encoder<'static>,
     effects: Rc<RefCell<Vec<TermEffect>>>,
+    shared_info: Rc<Cell<SharedTermInfo>>,
     cols: u16,
     rows: u16,
     cell_w: u32,
@@ -222,14 +303,27 @@ impl Term {
         }
 
         let effects = Rc::new(RefCell::new(Vec::new()));
+        let shared_info = Rc::new(Cell::new(SharedTermInfo {
+            cols,
+            rows,
+            cell_w: cell_w.max(1),
+            cell_h: cell_h.max(1),
+            is_dark: bg_is_dark(colors.background),
+        }));
         let collector = EffectCollector {
             queue: Rc::clone(&effects),
+            info: Rc::clone(&shared_info),
         };
         terminal
             .register_effects(collector)?
             .with_on_pty_write()?
             .with_on_bell()?
             .with_on_title_changed()?
+            .with_on_pwd_changed()?
+            .with_on_size()?
+            .with_on_color_scheme()?
+            .with_on_device_attributes()?
+            .with_on_xtversion()?
             .with_on_clipboard_write()?;
 
         let mut term = Self {
@@ -241,6 +335,7 @@ impl Term {
             key_encoder: key::Encoder::new()?,
             mouse_encoder: mouse::Encoder::new()?,
             effects,
+            shared_info,
             cols,
             rows,
             cell_w,
@@ -281,6 +376,9 @@ impl Term {
             palette.set(PaletteIndex(i as u8), to_vt_rgb(*c));
         }
         self.terminal.set_default_color_palette(Some(palette))?;
+        let mut info = self.shared_info.get();
+        info.is_dark = bg_is_dark(colors.background);
+        self.shared_info.set(info);
         self.dirty_force = true;
         Ok(())
     }
@@ -302,6 +400,12 @@ impl Term {
         self.cell_h = cell_h.max(1);
         self.terminal
             .resize(self.cols, self.rows, self.cell_w, self.cell_h)?;
+        let mut info = self.shared_info.get();
+        info.cols = self.cols;
+        info.rows = self.rows;
+        info.cell_w = self.cell_w;
+        info.cell_h = self.cell_h;
+        self.shared_info.set(info);
         self.dirty_force = true;
         Ok(())
     }
@@ -525,6 +629,39 @@ impl Term {
         }
     }
 
+    /// Capture the currently visible viewport as VT escape sequences or plain text
+    /// (used by `forn.live.screen_text` and cross-process clients like `buff`).
+    pub fn screen_text(&self, format: ScreenFormat, max_bytes: usize) -> Result<String, VtError> {
+        let mut formatter = Formatter::new(&self.terminal)?;
+        let vt_fmt = match format {
+            ScreenFormat::Vt => Format::Vt,
+            ScreenFormat::Plain => Format::Plain,
+        };
+        formatter.set_format(vt_fmt)?.set_trim(false)?;
+
+        if self.cols > 0
+            && self.rows > 0
+            && let (Ok(start), Ok(end)) = (
+                self.terminal.grid_ref(Point::Viewport(Coordinate { x: 0, y: 0 })),
+                self.terminal.grid_ref(Point::Viewport(Coordinate {
+                    x: self.cols - 1,
+                    y: (self.rows - 1) as u32,
+                })),
+            )
+        {
+            let sel = self.terminal.select(start, end, false);
+            formatter.set_selection(Some(sel))?;
+        }
+
+        let bytes = formatter.format_alloc(None)?;
+        let capped = if max_bytes > 0 && bytes.len() > max_bytes {
+            &bytes[..max_bytes]
+        } else {
+            &bytes[..]
+        };
+        Ok(String::from_utf8_lossy(capped).into_owned())
+    }
+
     // -------------------------------------------------------------- rendering
 
     /// Update `RenderState` from the VT terminal and extract a render frame if dirty.
@@ -567,7 +704,10 @@ impl Term {
                 };
 
                 let graphemes = cell.graphemes()?;
-                let text: String = if style.invisible || graphemes.is_empty() {
+                // Kitty virtual image placeholder (U+10EEEE) carries image ID in fg/underline
+                // metadata; never render it as visible text or decoration.
+                let is_kitty_placeholder = graphemes.first() == Some(&'\u{10EEEE}');
+                let text: String = if style.invisible || is_kitty_placeholder || graphemes.is_empty() {
                     String::new()
                 } else {
                     graphemes.iter().copied().collect()
@@ -584,8 +724,9 @@ impl Term {
                     bold: style.bold,
                     italic: style.italic,
                     faint: style.faint,
-                    underline: style.underline != libghostty_vt::style::Underline::None,
-                    strikethrough: style.strikethrough,
+                    underline: !is_kitty_placeholder
+                        && style.underline != libghostty_vt::style::Underline::None,
+                    strikethrough: !is_kitty_placeholder && style.strikethrough,
                     wide_spacer,
                 };
 
@@ -743,6 +884,11 @@ fn extract_rgba_pixels(
     })
 }
 
+fn bg_is_dark(bg: Rgb) -> bool {
+    // Perceived luminance (Rec. 709) < 0.5 => dark theme.
+    (0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32) < 128.0
+}
+
 fn to_vt_rgb(c: Rgb) -> VtRgb {
     VtRgb {
         r: c.r,
@@ -893,5 +1039,42 @@ mod tests {
             ),
             b"!"
         );
+    }
+
+    #[test]
+    fn answers_ratatui_image_queries_and_captures_screen_text() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(80, 24, 9, 18, &colors, CursorShape::Block, 16 * 1024 * 1024)
+            .expect("terminal init");
+
+        // Exactly what ratatui-image Picker::from_query_stdio() sends:
+        // Kitty probe + CSI 16t (cell size) + CSI c (DA1) + CSI > q (XTVERSION) + CSI ? 996 n.
+        term.write_vt(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c\x1b[>q\x1b[?996n");
+
+        let replies: Vec<u8> = term
+            .drain_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                TermEffect::PtyWrite(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let reply_str = String::from_utf8_lossy(&replies);
+        assert!(reply_str.contains("\x1b_Gi=31;OK\x1b\\"), "missing Kitty OK reply: {reply_str:?}");
+        assert!(reply_str.contains("\x1b[6;18;9t"), "missing CSI 16t cell size reply: {reply_str:?}");
+        assert!(reply_str.contains("\x1b[?62;"), "missing DA1 reply: {reply_str:?}");
+        assert!(reply_str.contains("forn "), "missing XTVERSION reply: {reply_str:?}");
+        assert!(reply_str.contains("\x1b[?997;1n"), "missing dark color-scheme reply: {reply_str:?}");
+
+        // Styled screen_text capture for buff.
+        term.write_vt(b"\x1b[1;32mhello\x1b[0m world\r\n");
+        let vt = term.screen_text(ScreenFormat::Vt, 1_048_576).unwrap();
+        assert!(vt.contains("hello") && vt.contains("world"), "vt capture: {vt:?}");
+        assert!(vt.contains("\x1b["), "expected SGR escape sequences in vt capture: {vt:?}");
+
+        let plain = term.screen_text(ScreenFormat::Plain, 1_048_576).unwrap();
+        assert!(plain.contains("hello world"));
+        assert!(!plain.contains("\x1b["));
     }
 }

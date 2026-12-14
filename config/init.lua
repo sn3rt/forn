@@ -13,6 +13,13 @@ forn.font = {
   fallback = { "DejaVu Sans Mono", "Noto Color Emoji" },
   size = 13.0,
   line_height = 1.15,
+  thicken = 0.25,     -- subtle stem darkening (0.0 = raw outlines)
+  gamma = 1.7,        -- Kitty-style alpha gamma for monochrome text
+  box_drawing = true, -- pixel-exact procedural borders, blocks & Powerline
+}
+
+forn.ipc = {
+  enabled = true,     -- per-window Unix socket ($FORN_SOCKET) for buff / siblings
 }
 
 forn.window = {

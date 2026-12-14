@@ -1,6 +1,7 @@
 struct ScreenUniform {
     size: vec2<f32>,
-    _pad: vec2<f32>,
+    is_srgb_surface: u32,
+    _pad: u32,
 };
 
 @group(0) @binding(0)
@@ -10,6 +11,24 @@ fn to_ndc(px: vec2<f32>) -> vec4<f32> {
     let x = (px.x / screen.size.x) * 2.0 - 1.0;
     let y = 1.0 - (px.y / screen.size.y) * 2.0;
     return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_output_rgb(srgb: vec3<f32>) -> vec3<f32> {
+    if (screen.is_srgb_surface != 0u) {
+        return vec3<f32>(
+            srgb_channel_to_linear(srgb.r),
+            srgb_channel_to_linear(srgb.g),
+            srgb_channel_to_linear(srgb.b),
+        );
+    }
+    return srgb;
 }
 
 fn quad_corner(vid: u32) -> vec2<f32> {
@@ -47,7 +66,8 @@ fn vs_rect(@builtin(vertex_index) vid: u32, inst: RectInstance) -> RectOut {
 
 @fragment
 fn fs_rect(in: RectOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+    let rgb = to_output_rgb(in.color.rgb);
+    return vec4<f32>(rgb * in.color.a, in.color.a);
 }
 
 // --------------------------------------------------------------------- Glyphs
@@ -86,10 +106,12 @@ fn vs_glyph(@builtin(vertex_index) vid: u32, inst: GlyphInstance) -> GlyphOut {
 fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
     let sample = textureSample(atlas_tex, atlas_samp, in.uv);
     if (in.is_color != 0u) {
-        return vec4<f32>(sample.rgb * sample.a, sample.a);
+        let rgb = to_output_rgb(sample.rgb);
+        return vec4<f32>(rgb * sample.a, sample.a);
     }
+    let rgb = to_output_rgb(in.color.rgb);
     let a = sample.a * in.color.a;
-    return vec4<f32>(in.color.rgb * a, a);
+    return vec4<f32>(rgb * a, a);
 }
 
 // --------------------------------------------------------------- Kitty Images
@@ -120,6 +142,8 @@ fn vs_image(@builtin(vertex_index) vid: u32, inst: ImageInstance) -> ImageOut {
 
 @fragment
 fn fs_image(in: ImageOut) -> @location(0) vec4<f32> {
+    // Kitty image textures use Rgba8UnormSrgb when the surface is sRGB, so
+    // hardware sampling already yields linear RGB matching the swapchain.
     let c = textureSample(img_tex, img_samp, in.uv);
     return vec4<f32>(c.rgb * c.a, c.a);
 }

@@ -20,6 +20,7 @@ impl Pty {
         rows: u16,
         cell_w: u16,
         cell_h: u16,
+        forn_socket: Option<&Path>,
     ) -> io::Result<Self> {
         let mut master_fd: RawFd = -1;
         let mut slave_fd: RawFd = -1;
@@ -69,7 +70,7 @@ impl Pty {
             .as_deref()
             .and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok());
 
-        let extra_env = build_env_pairs(&shell.env)?;
+        let extra_env = build_env_pairs(&shell.env, forn_socket)?;
 
         // SAFETY: Single-threaded startup (or only safe async-signal-safe calls in child).
         let pid = unsafe { libc::fork() };
@@ -289,7 +290,10 @@ fn resolve_command(shell: &ShellConfig) -> io::Result<(String, Vec<String>)> {
     Ok(("/bin/sh".to_string(), shell.args.clone()))
 }
 
-fn build_env_pairs(user_env: &HashMap<String, String>) -> io::Result<Vec<(CString, CString)>> {
+fn build_env_pairs(
+    user_env: &HashMap<String, String>,
+    forn_socket: Option<&Path>,
+) -> io::Result<Vec<(CString, CString)>> {
     let mut env: HashMap<String, String> = HashMap::new();
     // Use xterm-ghostty if terminfo is present, otherwise xterm-256color for universal compat.
     let term = if terminfo_exists("xterm-ghostty") {
@@ -304,6 +308,12 @@ fn build_env_pairs(user_env: &HashMap<String, String>) -> io::Result<Vec<(CStrin
         "TERM_PROGRAM_VERSION".to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
     );
+    if let Some(sock) = forn_socket {
+        env.insert(
+            "FORN_SOCKET".to_string(),
+            sock.to_string_lossy().into_owned(),
+        );
+    }
 
     for (k, v) in user_env {
         env.insert(k.clone(), v.clone());
@@ -353,7 +363,7 @@ mod tests {
             args: vec!["-c".to_string(), "printf 'hello-forn\\n'".to_string()],
             ..Default::default()
         };
-        let mut pty = Pty::spawn(&shell, 80, 24, 8, 16).unwrap();
+        let mut pty = Pty::spawn(&shell, 80, 24, 8, 16, None).unwrap();
         let mut collected = Vec::new();
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -381,7 +391,7 @@ mod tests {
             program: Some("/bin/cat".to_string()),
             ..Default::default()
         };
-        let mut pty = Pty::spawn(&shell, 80, 24, 8, 16).unwrap();
+        let mut pty = Pty::spawn(&shell, 80, 24, 8, 16, None).unwrap();
         thread::sleep(Duration::from_millis(80));
         pty.write(&[0x03]).unwrap();
 

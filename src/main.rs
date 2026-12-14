@@ -1,5 +1,7 @@
+mod boxdraw;
 mod config;
 mod font;
+mod ipc;
 mod lua;
 mod pty;
 mod render;
@@ -9,7 +11,7 @@ mod wayland;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::lua::LuaHost;
+use crate::lua::{CLIENT_LUA_SRC, LuaHost};
 
 struct CliArgs {
     config: Option<PathBuf>,
@@ -41,6 +43,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "-V" | "--version" => {
                 println!("forn {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "lua-api" => {
+                print!("{CLIENT_LUA_SRC}");
                 return Ok(None);
             }
             "-c" | "--config" => {
@@ -85,6 +91,7 @@ forn {} — lightweight GPU-accelerated native Wayland terminal
 
 USAGE:
   forn [OPTIONS] [-- COMMAND [ARGS...]]
+  forn lua-api                   Print the plain-Lua cross-process client library
 
 OPTIONS:
   -c, --config <PATH>            Load a specific init.lua instead of ~/.config/forn/init.lua

@@ -6,6 +6,7 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use swash::FontRef;
 
+use crate::boxdraw;
 use crate::config::FontConfig;
 
 pub const ATLAS_SIZE: u32 = 1024;
@@ -48,6 +49,7 @@ pub struct CellMetrics {
 }
 
 struct LoadedFace {
+    id: fontdb::ID,
     data: Arc<Vec<u8>>,
     index: u32,
 }
@@ -66,8 +68,13 @@ pub struct FontAtlas {
     bold: Option<LoadedFace>,
     italic: Option<LoadedFace>,
     bold_italic: Option<LoadedFace>,
+    has_distinct_bold: bool,
     fallbacks: Vec<LoadedFace>,
     px_size: f32,
+    scale_factor: f32,
+    thicken: f32,
+    gamma: f32,
+    box_drawing: bool,
     metrics: CellMetrics,
     cache: HashMap<GlyphKey, CachedGlyph>,
     pending_uploads: Vec<AtlasUpload>,
@@ -89,8 +96,13 @@ impl FontAtlas {
             bold: None,
             italic: None,
             bold_italic: None,
+            has_distinct_bold: false,
             fallbacks: Vec::new(),
             px_size: 16.0,
+            scale_factor: 1.0,
+            thicken: cfg.thicken,
+            gamma: cfg.gamma,
+            box_drawing: cfg.box_drawing,
             metrics: CellMetrics {
                 width: 9,
                 height: 18,
@@ -108,8 +120,12 @@ impl FontAtlas {
     }
 
     pub fn reconfigure(&mut self, cfg: &FontConfig, scale_factor: f64) {
+        self.scale_factor = scale_factor.max(0.5) as f32;
+        self.thicken = cfg.thicken.clamp(0.0, 2.0);
+        self.gamma = cfg.gamma.clamp(0.5, 3.0);
+        self.box_drawing = cfg.box_drawing;
         // Convert CSS/point size (96 DPI standard: 1pt = 4/3 px) scaled by Wayland scale factor.
-        self.px_size = (cfg.size * (96.0 / 72.0) * scale_factor as f32).clamp(6.0, 192.0);
+        self.px_size = (cfg.size * (96.0 / 72.0) * self.scale_factor).clamp(6.0, 192.0);
 
         self.regular = self.load_face(&cfg.family, Weight::NORMAL, Style::Normal)
             .or_else(|| self.load_monospace(Weight::NORMAL, Style::Normal));
@@ -119,6 +135,10 @@ impl FontAtlas {
             .or_else(|| self.load_monospace(Weight::NORMAL, Style::Italic));
         self.bold_italic = self.load_face(&cfg.family, Weight::BOLD, Style::Italic)
             .or_else(|| self.load_monospace(Weight::BOLD, Style::Italic));
+        self.has_distinct_bold = match (&self.regular, &self.bold) {
+            (Some(r), Some(b)) => r.id != b.id,
+            _ => false,
+        };
 
         self.fallbacks.clear();
         for fb in &cfg.fallback {
@@ -253,7 +273,7 @@ impl FontAtlas {
             fontdb::Source::File(path) => Arc::new(std::fs::read(path).ok()?),
             fontdb::Source::SharedFile(_, b) => Arc::new(b.as_ref().as_ref().to_vec()),
         };
-        Some(LoadedFace { data, index })
+        Some(LoadedFace { id, data, index })
     }
 
     fn compute_metrics(&self, line_height: f32) -> CellMetrics {
@@ -295,6 +315,22 @@ impl FontAtlas {
     }
 
     fn rasterize_char(&mut self, key: GlyphKey) -> Option<(Vec<u8>, u32, u32, i32, i32, bool)> {
+        // Render box-drawing, block elements, and Powerline glyphs procedurally at exact
+        // integer cell bounds so borders connect seamlessly with zero gaps.
+        if self.box_drawing
+            && boxdraw::is_box_drawing(key.ch)
+            && let Some(rgba) = boxdraw::rasterize(key.ch, self.metrics.width, self.metrics.height)
+        {
+            return Some((
+                rgba,
+                self.metrics.width,
+                self.metrics.height,
+                0,
+                self.metrics.baseline,
+                false,
+            ));
+        }
+
         let primary = match (key.bold, key.italic) {
             (true, true) => self
                 .bold_italic
@@ -305,6 +341,9 @@ impl FontAtlas {
             (false, true) => self.italic.as_ref().or(self.regular.as_ref()),
             (false, false) => self.regular.as_ref(),
         };
+
+        let synthetic_bold = key.bold && !self.has_distinct_bold;
+        let embolden = (self.thicken + if synthetic_bold { 0.5 } else { 0.0 }) * self.scale_factor;
 
         // Try primary styled face first, then regular, then fallback chain.
         let candidates = primary
@@ -320,7 +359,14 @@ impl FontAtlas {
             if gid == 0 {
                 continue;
             }
-            if let Some(res) = render_glyph(&mut self.scale_ctx, font, gid, self.px_size) {
+            if let Some(res) = render_glyph(
+                &mut self.scale_ctx,
+                font,
+                gid,
+                self.px_size,
+                embolden,
+                self.gamma,
+            ) {
                 return Some(res);
             }
         }
@@ -333,15 +379,20 @@ fn render_glyph(
     font: FontRef<'_>,
     gid: u16,
     px_size: f32,
+    embolden: f32,
+    gamma: f32,
 ) -> Option<(Vec<u8>, u32, u32, i32, i32, bool)> {
     let mut scaler = scale_ctx.builder(font).size(px_size).hint(true).build();
-    let image = Render::new(&[
+    let mut renderer = Render::new(&[
         Source::ColorOutline(0),
         Source::ColorBitmap(StrikeWith::BestFit),
         Source::Outline,
-    ])
-    .format(Format::Alpha)
-    .render(&mut scaler, gid)?;
+    ]);
+    renderer.format(Format::Alpha);
+    if embolden > 0.0 {
+        renderer.embolden(embolden);
+    }
+    let image = renderer.render(&mut scaler, gid)?;
 
     let w = image.placement.width;
     let h = image.placement.height;
@@ -349,12 +400,26 @@ fn render_glyph(
         return None;
     }
 
+    let inv_gamma = if gamma > 0.0 && (gamma - 1.0).abs() > 0.01 {
+        Some(1.0 / gamma)
+    } else {
+        None
+    };
+    let adjust_alpha = |a: u8| -> u8 {
+        match inv_gamma {
+            Some(ig) if a > 0 && a < 255 => {
+                (((a as f32 / 255.0).powf(ig)) * 255.0).round().clamp(0.0, 255.0) as u8
+            }
+            _ => a,
+        }
+    };
+
     let (rgba, is_color) = match image.content {
         swash::scale::image::Content::Color => (image.data, true),
         swash::scale::image::Content::Mask => {
             let mut out = Vec::with_capacity((w * h * 4) as usize);
             for a in image.data {
-                out.extend_from_slice(&[255, 255, 255, a]);
+                out.extend_from_slice(&[255, 255, 255, adjust_alpha(a)]);
             }
             (out, false)
         }
@@ -362,7 +427,7 @@ fn render_glyph(
             let mut out = Vec::with_capacity((w * h * 4) as usize);
             for &[r, g, b] in image.data.as_chunks::<3>().0 {
                 let a = ((r as u16 + g as u16 + b as u16) / 3) as u8;
-                out.extend_from_slice(&[255, 255, 255, a]);
+                out.extend_from_slice(&[255, 255, 255, adjust_alpha(a)]);
             }
             (out, false)
         }
@@ -382,7 +447,8 @@ mod tests {
         let m = atlas.metrics();
         assert!(m.width >= 4 && m.height >= 8);
 
-        // If the host has at least one system font, rasterizing 'A' must produce pixels.
+        // If the host has at least one system font, rasterizing 'A' must produce pixels
+        // and thickening + gamma should increase total ink coverage over raw outlines.
         if atlas.regular.is_some() {
             let g = atlas
                 .get_or_rasterize(GlyphKey {
@@ -392,7 +458,47 @@ mod tests {
                 })
                 .expect("should rasterize 'A'");
             assert!(g.width > 0 && g.height > 0);
-            assert!(!atlas.drain_uploads().is_empty());
+            let thickened_sum: u64 = atlas
+                .drain_uploads()
+                .iter()
+                .flat_map(|u| u.rgba.iter().skip(3).step_by(4))
+                .map(|&a| a as u64)
+                .sum();
+
+            let raw_cfg = FontConfig {
+                thicken: 0.0,
+                gamma: 1.0,
+                ..FontConfig::default()
+            };
+            let mut raw_atlas = FontAtlas::new(&raw_cfg, 1.0);
+            let _ = raw_atlas.get_or_rasterize(GlyphKey {
+                ch: 'A',
+                bold: false,
+                italic: false,
+            });
+            let raw_sum: u64 = raw_atlas
+                .drain_uploads()
+                .iter()
+                .flat_map(|u| u.rgba.iter().skip(3).step_by(4))
+                .map(|&a| a as u64)
+                .sum();
+            assert!(
+                thickened_sum > raw_sum,
+                "expected thickened/gamma ink ({thickened_sum}) > raw ({raw_sum})"
+            );
         }
+
+        // Procedural box-drawing fills exact cell bounds.
+        let bx = atlas
+            .get_or_rasterize(GlyphKey {
+                ch: '╔',
+                bold: false,
+                italic: false,
+            })
+            .expect("box drawing must rasterize");
+        assert_eq!(bx.width, m.width);
+        assert_eq!(bx.height, m.height);
+        assert_eq!(bx.left, 0);
+        assert_eq!(bx.top, m.baseline);
     }
 }

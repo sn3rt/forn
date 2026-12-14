@@ -2,25 +2,37 @@ pub mod runtimepath;
 
 use std::cell::RefCell;
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use mlua::chunk::ChunkMode;
-use mlua::{Function, Lua, Table, Value};
+use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
+use serde_json::Value as JsonValue;
 
 use crate::config::{
     Action, ColorConfig, Config, CursorShape, KeyCombo, KeyMods, Rgb,
 };
+use crate::ipc::{MAX_JSON_DEPTH, REMOTE_VERBS, check_json_depth};
+use crate::term::ScreenFormat;
 use runtimepath::{RuntimePath, default_builtin_runtime, default_config_dir};
 
+/// Plain-Lua client stub shipped by `forn lua-api` and the `client` live verb.
+pub const CLIENT_LUA_SRC: &str = include_str!("forn.lua");
+
+pub type ScreenTextFn = Box<dyn Fn(ScreenFormat, usize) -> Result<String, String>>;
+
 /// Read-only snapshot of live terminal state exposed through `forn.live`.
-/// Designed so a future cross-process Unix socket server can dispatch directly
+/// Designed so the cross-process Unix socket server dispatches directly
 /// into `forn.live.<verb>` without duplicating any schema or encoder.
 #[derive(Debug, Clone)]
 pub struct LiveSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub title: String,
+    pub cwd: String,
     pub opacity: f32,
     pub font_size: f32,
     pub colors: ColorConfig,
@@ -32,6 +44,7 @@ impl LiveSnapshot {
             cols: cfg.window.cols,
             rows: cfg.window.rows,
             title: cfg.window.title.clone(),
+            cwd: String::new(),
             opacity: cfg.window.opacity,
             font_size: cfg.font.size,
             colors: cfg.colors.clone(),
@@ -76,6 +89,8 @@ pub struct LuaHost {
     no_plugins: bool,
     live_state: Rc<RefCell<LiveSnapshot>>,
     live_commands: Rc<RefCell<Vec<LiveCommand>>>,
+    screen_reader: Rc<RefCell<Option<ScreenTextFn>>>,
+    socket_path: Option<PathBuf>,
 }
 
 impl LuaHost {
@@ -106,6 +121,7 @@ impl LuaHost {
         let default_cfg = Config::default();
         let live_state = Rc::new(RefCell::new(LiveSnapshot::from_config(&default_cfg)));
         let live_commands = Rc::new(RefCell::new(Vec::new()));
+        let screen_reader: Rc<RefCell<Option<ScreenTextFn>>> = Rc::new(RefCell::new(None));
         let next_callback_id = Rc::new(RefCell::new(1u64));
 
         // 1. Discover runtimepath and wire `lua/` into `package.path`.
@@ -129,6 +145,7 @@ impl LuaHost {
             &lua,
             &live_state,
             &live_commands,
+            &screen_reader,
             &next_callback_id,
         )
         .map_err(fmt_err)?;
@@ -187,6 +204,8 @@ impl LuaHost {
                 no_plugins,
                 live_state,
                 live_commands,
+                screen_reader,
+                socket_path: None,
             },
             config,
         ))
@@ -195,9 +214,53 @@ impl LuaHost {
     /// Reload into a clean Lua VM so plugins and list-form handlers are never duplicated.
     pub fn reload(&self) -> Result<(Self, Config), String> {
         let explicit = self.config_path.as_deref();
-        let (host, cfg) = Self::load(explicit, self.no_plugins)?;
+        let (mut host, cfg) = Self::load(explicit, self.no_plugins)?;
+        if let Some(ref sock) = self.socket_path {
+            host.set_socket_path(sock);
+        }
         host.fire_reload();
         Ok((host, cfg))
+    }
+
+    pub fn set_screen_reader(&self, reader: ScreenTextFn) {
+        *self.screen_reader.borrow_mut() = Some(reader);
+    }
+
+    pub fn set_socket_path(&mut self, path: &Path) {
+        self.socket_path = Some(path.to_path_buf());
+        if let Ok(forn) = self.forn_table() {
+            let _ = forn.set("_socket_path", path.to_string_lossy().as_ref());
+        }
+    }
+
+    /// Dispatch a remote cross-process call directly into `forn.live[verb]`
+    /// (single definition shared between local Lua and remote Unix socket).
+    pub fn dispatch_live_call(
+        &self,
+        verb: &str,
+        args: &[JsonValue],
+    ) -> Result<Vec<JsonValue>, String> {
+        if !REMOTE_VERBS.contains(&verb) {
+            return Err(format!("no such call: {verb}"));
+        }
+        let forn = self.forn_table().map_err(fmt_err)?;
+        let live: Table = forn.get("live").map_err(fmt_err)?;
+        let func: Function = live
+            .get(verb)
+            .map_err(|_| format!("no such call: {verb}"))?;
+
+        let mut lua_args = MultiValue::new();
+        for arg in args {
+            check_json_depth(arg, 0)?;
+            lua_args.push_back(json_to_lua(&self.lua, arg, 0).map_err(fmt_err)?);
+        }
+
+        let ret: MultiValue = func.call(lua_args).map_err(fmt_err)?;
+        let mut out = Vec::with_capacity(ret.len());
+        for val in ret {
+            out.push(lua_to_json(val, 0)?);
+        }
+        Ok(out)
     }
 
     pub fn config_dir(&self) -> &Path {
@@ -352,6 +415,7 @@ fn build_forn_module(
     lua: &Lua,
     live_state: &Rc<RefCell<LiveSnapshot>>,
     live_commands: &Rc<RefCell<Vec<LiveCommand>>>,
+    screen_reader: &Rc<RefCell<Option<ScreenTextFn>>>,
     next_callback_id: &Rc<RefCell<u64>>,
 ) -> mlua::Result<()> {
     let forn = lua.create_table()?;
@@ -449,14 +513,18 @@ fn build_forn_module(
         Ok(())
     })?;
 
-    // `forn.live` — local live query/control surface (also the future socket dispatch table).
-    let live = build_live_table(lua, live_state, live_commands)?;
+    // `forn.live` — local live query/control surface (also the remote socket dispatch table).
+    let live = build_live_table(lua, live_state, live_commands, screen_reader)?;
+    let stream = build_stream_table(lua)?;
+    let fs_tbl = build_fs_table(lua)?;
 
     forn.set("keys", keys)?;
     forn.set("key", key_fn)?;
     forn.set("action", action)?;
     forn.set("on", on)?;
     forn.set("live", live)?;
+    forn.set("stream", stream)?;
+    forn.set("fs", fs_tbl)?;
     forn.set("_handlers", handlers)?;
     forn.set("_callbacks", callbacks)?;
 
@@ -465,6 +533,91 @@ fn build_forn_module(
     let loaded: Table = package.get("loaded")?;
     loaded.set("forn", forn)?;
     Ok(())
+}
+
+struct StreamHandle(RefCell<Option<UnixStream>>);
+
+impl UserData for StreamHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("send", |_, this, bytes: mlua::LuaString| {
+            let mut guard = this.0.borrow_mut();
+            let Some(ref mut stream) = *guard else {
+                return Ok((false, Some("stream closed".to_string())));
+            };
+            match stream.write_all(&bytes.as_bytes()).and_then(|_| stream.flush()) {
+                Ok(()) => Ok((true, None)),
+                Err(e) => Ok((false, Some(e.to_string()))),
+            }
+        });
+        methods.add_method("recv", |lua, this, n: usize| {
+            let mut guard = this.0.borrow_mut();
+            let Some(ref mut stream) = *guard else {
+                return Ok((Value::Nil, Some("stream closed".to_string())));
+            };
+            let cap = n.clamp(1, 1024 * 1024);
+            let mut buf = vec![0u8; cap];
+            match stream.read(&mut buf) {
+                Ok(read) => {
+                    let s = lua.create_string(&buf[..read])?;
+                    Ok((Value::String(s), None))
+                }
+                Err(e) => Ok((Value::Nil, Some(e.to_string()))),
+            }
+        });
+        methods.add_method("close", |_, this, ()| {
+            *this.0.borrow_mut() = None;
+            Ok(true)
+        });
+    }
+}
+
+fn build_stream_table(lua: &Lua) -> mlua::Result<Table> {
+    let stream = lua.create_table()?;
+    stream.set(
+        "connect",
+        lua.create_function(|lua, (path, timeout_ms): (String, Option<u64>)| {
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(1000).clamp(10, 30_000));
+            match UnixStream::connect(&path) {
+                Ok(s) => {
+                    let _ = s.set_read_timeout(Some(timeout));
+                    let _ = s.set_write_timeout(Some(timeout));
+                    let ud = lua.create_userdata(StreamHandle(RefCell::new(Some(s))))?;
+                    Ok((Value::UserData(ud), Value::Nil))
+                }
+                Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+            }
+        })?,
+    )?;
+    Ok(stream)
+}
+
+fn build_fs_table(lua: &Lua) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set(
+        "ls",
+        lua.create_function(|lua, dir: String| {
+            let out = lua.create_table()?;
+            if let Ok(rd) = fs::read_dir(dir) {
+                let mut names: Vec<String> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                for (i, name) in names.into_iter().enumerate() {
+                    out.raw_set(i + 1, name)?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+    tbl.set(
+        "read",
+        lua.create_function(|lua, path: String| match fs::read_to_string(path) {
+            Ok(s) => Ok(Value::String(lua.create_string(s)?)),
+            Err(_) => Ok(Value::Nil),
+        })?,
+    )?;
+    Ok(tbl)
 }
 
 fn store_binding_value(
@@ -491,8 +644,39 @@ fn build_live_table(
     lua: &Lua,
     live_state: &Rc<RefCell<LiveSnapshot>>,
     live_commands: &Rc<RefCell<Vec<LiveCommand>>>,
+    screen_reader: &Rc<RefCell<Option<ScreenTextFn>>>,
 ) -> mlua::Result<Table> {
     let live = lua.create_table()?;
+
+    let reader = Rc::clone(screen_reader);
+    live.set(
+        "screen_text",
+        lua.create_function(move |_, opts: Option<Table>| {
+            let mut format = ScreenFormat::Vt;
+            let mut max_bytes = 1_048_576usize;
+            if let Some(tbl) = opts {
+                if let Some(fmt_str) = tbl.get::<Option<String>>("format")? {
+                    format = match fmt_str.to_ascii_lowercase().as_str() {
+                        "vt" | "ansi" => ScreenFormat::Vt,
+                        "plain" | "text" => ScreenFormat::Plain,
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid screen_text format '{other}' (expected 'vt' or 'plain')"
+                            )));
+                        }
+                    };
+                }
+                if let Some(mb) = tbl.get::<Option<usize>>("max_bytes")? {
+                    max_bytes = mb.min(4 * 1024 * 1024);
+                }
+            }
+            let guard = reader.borrow();
+            let Some(ref f) = *guard else {
+                return Ok(String::new());
+            };
+            f(format, max_bytes).map_err(mlua::Error::RuntimeError)
+        })?,
+    )?;
 
     let st = Rc::clone(live_state);
     live.set(
@@ -503,6 +687,7 @@ fn build_live_table(
             t.set("cols", s.cols)?;
             t.set("rows", s.rows)?;
             t.set("title", s.title.as_str())?;
+            t.set("cwd", s.cwd.as_str())?;
             t.set("opacity", s.opacity)?;
             t.set("font_size", s.font_size)?;
             Ok(t)
@@ -513,6 +698,12 @@ fn build_live_table(
     live.set(
         "title",
         lua.create_function(move |_, ()| Ok(st.borrow().title.clone()))?,
+    )?;
+
+    let st = Rc::clone(live_state);
+    live.set(
+        "cwd",
+        lua.create_function(move |_, ()| Ok(st.borrow().cwd.clone()))?,
     )?;
 
     let st = Rc::clone(live_state);
@@ -594,24 +785,14 @@ fn build_live_table(
         })?,
     )?;
 
-    // Ship `verbs()` from version 1 so future cross-process clients can introspect cleanly.
+    // Ship `client()` and `verbs()` from version 1 so sibling tools can fetch
+    // the plain-Lua client library and introspect the exposed surface.
+    live.set("client", lua.create_function(|_, ()| Ok(CLIENT_LUA_SRC))?)?;
     live.set(
         "verbs",
         lua.create_function(|lua, ()| {
-            let verbs = [
-                "window",
-                "title",
-                "colors",
-                "set_colors",
-                "set_opacity",
-                "set_font_size",
-                "send_text",
-                "reload",
-                "quit",
-                "verbs",
-            ];
             let t = lua.create_table()?;
-            for (i, v) in verbs.iter().enumerate() {
+            for (i, v) in REMOTE_VERBS.iter().enumerate() {
                 t.set(i + 1, *v)?;
             }
             Ok(t)
@@ -619,6 +800,87 @@ fn build_live_table(
     )?;
 
     Ok(live)
+}
+
+fn json_to_lua(lua: &Lua, val: &JsonValue, depth: usize) -> mlua::Result<Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(mlua::Error::RuntimeError(
+            "JSON nesting depth exceeded".to_string(),
+        ));
+    }
+    match val {
+        JsonValue::Null => Ok(Value::Nil),
+        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Integer(i))
+            } else {
+                Ok(Value::Number(n.as_f64().unwrap_or(0.0)))
+            }
+        }
+        JsonValue::String(s) => Ok(Value::String(lua.create_string(s)?)),
+        JsonValue::Array(arr) => {
+            let t = lua.create_table()?;
+            for (i, item) in arr.iter().enumerate() {
+                t.raw_set(i + 1, json_to_lua(lua, item, depth + 1)?)?;
+            }
+            Ok(Value::Table(t))
+        }
+        JsonValue::Object(map) => {
+            let t = lua.create_table()?;
+            for (k, v) in map {
+                t.set(k.as_str(), json_to_lua(lua, v, depth + 1)?)?;
+            }
+            Ok(Value::Table(t))
+        }
+    }
+}
+
+fn lua_to_json(val: Value, depth: usize) -> Result<JsonValue, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("Lua value nested too deeply to encode".to_string());
+    }
+    match val {
+        Value::Nil => Ok(JsonValue::Null),
+        Value::Boolean(b) => Ok(JsonValue::Bool(b)),
+        Value::Integer(i) => Ok(JsonValue::Number(i.into())),
+        Value::Number(n) => serde_json::Number::from_f64(n)
+            .map(JsonValue::Number)
+            .ok_or_else(|| "cannot encode NaN or infinite float".to_string()),
+        Value::String(s) => Ok(JsonValue::String(
+            s.to_str()
+                .map(|x| x.to_string())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&s.as_bytes()).into_owned()),
+        )),
+        Value::Table(tbl) => {
+            let seq_len = tbl.raw_len();
+            let mut total_keys = 0usize;
+            for _ in tbl.pairs::<Value, Value>() {
+                total_keys += 1;
+            }
+            if seq_len > 0 && seq_len == total_keys {
+                let mut arr = Vec::with_capacity(seq_len);
+                for i in 1..=seq_len {
+                    let v: Value = tbl.raw_get(i).map_err(fmt_err)?;
+                    arr.push(lua_to_json(v, depth + 1)?);
+                }
+                Ok(JsonValue::Array(arr))
+            } else {
+                let mut map = serde_json::Map::new();
+                for pair in tbl.pairs::<Value, Value>() {
+                    let (k, v) = pair.map_err(fmt_err)?;
+                    let key = match k {
+                        Value::String(s) => s.to_str().map(|x| x.to_string()).map_err(fmt_err)?,
+                        Value::Integer(i) => i.to_string(),
+                        _ => continue,
+                    };
+                    map.insert(key, lua_to_json(v, depth + 1)?);
+                }
+                Ok(JsonValue::Object(map))
+            }
+        }
+        other => Err(format!("cannot encode Lua value of type {:?}", other.type_name())),
+    }
 }
 
 fn extract_config(lua: &Lua) -> Result<Config, String> {
@@ -642,7 +904,7 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         cfg.kitty_graphics_limit = limit;
     }
 
-    // `forn.font = { family = "...", size = 13, line_height = 1.15, fallback = { ... } }`
+    // `forn.font = { family, size, line_height, thicken, gamma, box_drawing, fallback }`
     if let Some(font) = forn.get::<Option<Table>>("font").map_err(fmt_err)? {
         if let Some(family) = font.get::<Option<String>>("family").map_err(fmt_err)? {
             cfg.font.family = family;
@@ -653,6 +915,15 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         if let Some(lh) = font.get::<Option<f32>>("line_height").map_err(fmt_err)? {
             cfg.font.line_height = lh.clamp(0.8, 3.0);
         }
+        if let Some(thicken) = font.get::<Option<f32>>("thicken").map_err(fmt_err)? {
+            cfg.font.thicken = thicken.clamp(0.0, 2.0);
+        }
+        if let Some(gamma) = font.get::<Option<f32>>("gamma").map_err(fmt_err)? {
+            cfg.font.gamma = gamma.clamp(0.5, 3.0);
+        }
+        if let Some(bd) = font.get::<Option<bool>>("box_drawing").map_err(fmt_err)? {
+            cfg.font.box_drawing = bd;
+        }
         if let Some(fb) = font.get::<Option<Table>>("fallback").map_err(fmt_err)? {
             let mut list = Vec::new();
             for i in 1..=fb.raw_len() {
@@ -662,6 +933,13 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
             }
             cfg.font.fallback = list;
         }
+    }
+
+    // `forn.ipc = { enabled = true | false }`
+    if let Some(ipc) = forn.get::<Option<Table>>("ipc").map_err(fmt_err)?
+        && let Some(enabled) = ipc.get::<Option<bool>>("enabled").map_err(fmt_err)?
+    {
+        cfg.ipc.enabled = enabled;
     }
 
     // `forn.colors = { foreground = "#...", background = "#...", palette = { ... } }`
@@ -1050,6 +1328,86 @@ end)
         let ref_cfg = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config/init.lua");
         let (_, cfg) = LuaHost::load(Some(&ref_cfg), true).expect("config/init.lua must load");
         assert_eq!(cfg.font.family, "JetBrains Mono");
+        assert!((cfg.font.thicken - 0.25).abs() < 0.01);
+        assert!((cfg.font.gamma - 1.7).abs() < 0.01);
+        assert!(cfg.font.box_drawing);
+        assert!(cfg.ipc.enabled);
         assert_eq!(cfg.scrollback, 10_000);
+    }
+
+    #[test]
+    fn client_lua_stub_talks_to_live_ipc_server_and_captures_vt_screen() {
+        use crate::ipc::IpcServer;
+        use crate::term::Term;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let tmp = std::env::temp_dir().join(format!("forn-e2e-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sock = tmp.join("forn-e2e.sock");
+        let mut server = IpcServer::bind(&sock).unwrap();
+
+        let (host, cfg) = LuaHost::load(None, true).unwrap();
+        let term = Rc::new(RefCell::new(
+            Term::new(40, 6, 8, 16, &cfg.colors, cfg.cursor.style, 1024 * 1024).unwrap(),
+        ));
+        term.borrow_mut()
+            .write_vt(b"\x1b[1;36mforn-screen\x1b[0m\r\n");
+
+        let term_ref = Rc::clone(&term);
+        host.set_screen_reader(Box::new(move |fmt, max_bytes| {
+            term_ref
+                .borrow()
+                .screen_text(fmt, max_bytes)
+                .map_err(|e| format!("{e:?}"))
+        }));
+
+        // Run the plain-Lua client stub in a separate thread against our live socket.
+        let sock_str = sock.to_string_lossy().into_owned();
+        let client_thread = thread::spawn(move || {
+            let (client_host, _) = LuaHost::load(None, true).unwrap();
+            let lua = client_host.lua();
+            let forn_mod: Table = lua
+                .globals()
+                .get::<Table>("package")
+                .unwrap()
+                .get::<Table>("loaded")
+                .unwrap()
+                .get("forn")
+                .unwrap();
+            let stream: Table = forn_mod.get("stream").unwrap();
+            let loader: Function = lua.load(CLIENT_LUA_SRC).into_function().unwrap();
+            let client: Table = loader.call(stream).unwrap();
+
+            let opts = lua.create_table().unwrap();
+            opts.set("path", sock_str.as_str()).unwrap();
+            let session: Table = client.get::<Function>("connect").unwrap().call(opts).unwrap();
+
+            let screen_opts = lua.create_table().unwrap();
+            screen_opts.set("format", "vt").unwrap();
+            let screen: String = session
+                .get::<Function>("screen_text")
+                .unwrap()
+                .call(screen_opts)
+                .unwrap();
+            assert!(screen.contains("forn-screen"), "got screen: {screen:?}");
+            assert!(screen.contains("\x1b["), "expected VT escapes: {screen:?}");
+
+            let verbs: Table = session.get::<Function>("verbs").unwrap().call(()).unwrap();
+            assert!(verbs.raw_len() >= 8);
+
+            let close_fn: Function = session.get("close").unwrap();
+            let _: bool = close_fn.call(session).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client_thread.is_finished() && Instant::now() < deadline {
+            server.poll_clients(|verb, args| host.dispatch_live_call(verb, args));
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        client_thread.join().unwrap();
+        drop(server);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

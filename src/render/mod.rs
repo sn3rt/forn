@@ -16,7 +16,8 @@ use crate::term::{FrameData, KittyImagePixels, KittyLayer};
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ScreenUniform {
     size: [f32; 2],
-    _pad: [f32; 2],
+    is_srgb_surface: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -61,6 +62,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
+    is_srgb_surface: bool,
     screen_buf: wgpu::Buffer,
     screen_bind_group: wgpu::BindGroup,
     atlas_texture: wgpu::Texture,
@@ -141,13 +143,16 @@ impl Renderer {
         .map_err(|e| format!("failed to open Vulkan device: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
+        // Prefer an sRGB surface format so GPU blending operates in linear light
+        // (eliminating thin/washed-out antialiased text stems on dark backgrounds).
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.remove_srgb_suffix() == *f)
+            .find(|f| f.remove_srgb_suffix() != *f)
             .or_else(|| caps.formats.first().copied())
             .ok_or("surface reported no supported formats")?;
+        let is_srgb_surface = format.remove_srgb_suffix() != format;
 
         let alpha_mode = if caps
             .alpha_modes
@@ -189,10 +194,11 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
         });
 
-        // Uniform buffer for viewport pixel dimensions.
+        // Uniform buffer for viewport pixel dimensions & color-space flag.
         let screen_uniform = ScreenUniform {
             size: [w as f32, h as f32],
-            _pad: [0.0, 0.0],
+            is_srgb_surface: u32::from(is_srgb_surface),
+            _pad: 0,
         };
         let screen_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("screen-uniform"),
@@ -204,7 +210,7 @@ impl Renderer {
             label: Some("screen-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -415,6 +421,7 @@ impl Renderer {
             device,
             queue,
             surface_config,
+            is_srgb_surface,
             screen_buf,
             screen_bind_group,
             atlas_texture,
@@ -440,7 +447,8 @@ impl Renderer {
 
         let u = ScreenUniform {
             size: [w as f32, h as f32],
-            _pad: [0.0, 0.0],
+            is_srgb_surface: u32::from(self.is_srgb_surface),
+            _pad: 0,
         };
         self.queue.write_buffer(&self.screen_buf, 0, bytemuck::bytes_of(&u));
     }
@@ -712,10 +720,18 @@ impl Renderer {
             });
 
         let clear = frame.default_bg.to_f32_rgba(opacity);
+        let to_out = |c: f32| -> f64 {
+            let v = if self.is_srgb_surface {
+                srgb_to_linear(c)
+            } else {
+                c
+            };
+            (v * opacity) as f64
+        };
         let clear_color = wgpu::Color {
-            r: (clear[0] * opacity) as f64,
-            g: (clear[1] * opacity) as f64,
-            b: (clear[2] * opacity) as f64,
+            r: to_out(clear[0]),
+            g: to_out(clear[1]),
+            b: to_out(clear[2]),
             a: opacity as f64,
         };
 
@@ -797,6 +813,11 @@ impl Renderer {
     }
 
     fn upload_kitty_image(&mut self, pix: &KittyImagePixels) {
+        let format = if self.is_srgb_surface {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kitty-image"),
             size: wgpu::Extent3d {
@@ -807,7 +828,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -859,6 +880,14 @@ impl Renderer {
                 bind_group,
             },
         );
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
     }
 }
 

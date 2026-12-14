@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
@@ -38,6 +40,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 use crate::config::{Action, Config, KeyCombo, KeyMods};
 use crate::font::FontAtlas;
+use crate::ipc::IpcServer;
 use crate::lua::{KeyHookResult, LiveCommand, LuaHost};
 use crate::pty::Pty;
 use crate::render::Renderer;
@@ -45,7 +48,7 @@ use crate::term::{MouseInput, Term, TermEffect};
 
 const DOUBLE_CLICK_MS: u128 = 350;
 
-pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
+pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| {
         let wd = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "<unset>".into());
         let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "<unset>".into());
@@ -95,16 +98,43 @@ pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
     let wl_surface_ptr = window.wl_surface().id().as_ptr().cast();
     let renderer = unsafe { Renderer::new_wayland(wl_display_ptr, wl_surface_ptr, logical_w, logical_h)? };
 
-    let mut term = Term::new(
-        config.window.cols,
-        config.window.rows,
-        metrics.width,
-        metrics.height,
-        &config.colors,
-        config.cursor.style,
-        config.kitty_graphics_limit,
-    )
-    .map_err(|e| format!("failed to initialize libghostty-vt: {e:?}"))?;
+    let term = Rc::new(RefCell::new(
+        Term::new(
+            config.window.cols,
+            config.window.rows,
+            metrics.width,
+            metrics.height,
+            &config.colors,
+            config.cursor.style,
+            config.kitty_graphics_limit,
+        )
+        .map_err(|e| format!("failed to initialize libghostty-vt: {e:?}"))?,
+    ));
+
+    // Bind per-window cross-process Unix socket (enabled by default; opt-out via forn.ipc.enabled = false).
+    let ipc_server = if config.ipc.enabled {
+        match IpcServer::bind_default() {
+            Ok(srv) => {
+                lua_host.set_socket_path(srv.path());
+                Some(srv)
+            }
+            Err(err) => {
+                eprintln!("forn: failed to bind IPC socket (continuing without IPC): {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Wire `forn.live.screen_text` directly to the live `libghostty-vt` terminal.
+    let term_for_lua = Rc::clone(&term);
+    lua_host.set_screen_reader(Box::new(move |fmt, max_bytes| {
+        term_for_lua
+            .borrow()
+            .screen_text(fmt, max_bytes)
+            .map_err(|e| format!("screen_text failed: {e:?}"))
+    }));
 
     let pty = Pty::spawn(
         &config.shell,
@@ -112,6 +142,7 @@ pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
         config.window.rows,
         metrics.width as u16,
         metrics.height as u16,
+        ipc_server.as_ref().map(IpcServer::path),
     )
     .map_err(|e| format!("failed to spawn shell PTY: {e}"))?;
 
@@ -137,6 +168,17 @@ pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
         })
         .map_err(|e| format!("failed to register PTY source: {e}"))?;
 
+    // Wake the event loop immediately when a sibling (e.g. `buff`) connects to `$FORN_SOCKET`.
+    if let Some(ref srv) = ipc_server
+        && let Ok(ipc_fd) = srv.as_fd().try_clone_to_owned()
+    {
+        let ipc_source = Generic::new(ipc_fd, Interest::READ, Mode::Level);
+        let _ = loop_handle.insert_source(ipc_source, |_, _, state: &mut AppState| {
+            state.poll_ipc();
+            Ok(PostAction::Continue)
+        });
+    }
+
     // Register SIGUSR1 for live config reload (`kill -USR1 <pid>`).
     if let Ok(signals) = Signals::new(&[Signal::SIGUSR1]) {
         let _ = loop_handle.insert_source(signals, |ev, _, state: &mut AppState| {
@@ -146,7 +188,7 @@ pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
         });
     }
 
-    term.mark_dirty();
+    term.borrow_mut().mark_dirty();
 
     let mut state = AppState {
         registry_state,
@@ -184,14 +226,21 @@ pub fn run(lua_host: LuaHost, config: Config) -> Result<(), String> {
         atlas,
         term,
         pty,
+        ipc_server,
         renderer,
     };
 
     while !state.should_exit {
+        let timeout = if state.ipc_server.as_ref().is_some_and(IpcServer::has_active_clients) {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(16)
+        };
         event_loop
-            .dispatch(Some(Duration::from_millis(16)), &mut state)
+            .dispatch(Some(timeout), &mut state)
             .map_err(|e| format!("event loop error: {e}"))?;
 
+        state.poll_ipc();
         state.flush_pty_writes();
         state.process_live_commands();
         state.maybe_render();
@@ -238,8 +287,9 @@ struct AppState {
     config: Config,
     lua_host: LuaHost,
     atlas: FontAtlas,
-    term: Term,
+    term: Rc<RefCell<Term>>,
     pty: Pty,
+    ipc_server: Option<IpcServer>,
     renderer: Renderer,
 }
 
@@ -256,13 +306,20 @@ impl AppState {
         (px, py)
     }
 
+    fn poll_ipc(&mut self) {
+        if let Some(ref mut srv) = self.ipc_server {
+            let lua = &self.lua_host;
+            srv.poll_clients(|verb, args| lua.dispatch_live_call(verb, args));
+        }
+    }
+
     fn on_pty_readable(&mut self) {
         let mut buf = [0u8; 32 * 1024];
         loop {
             match self.pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    self.term.write_vt(&buf[..n]);
+                    self.term.borrow_mut().write_vt(&buf[..n]);
                 }
                 Err(_) => {
                     self.should_exit = true;
@@ -286,13 +343,17 @@ impl AppState {
     }
 
     fn drain_term_effects(&mut self) {
-        for eff in self.term.drain_effects() {
+        let effects = self.term.borrow_mut().drain_effects();
+        for eff in effects {
             match eff {
                 TermEffect::PtyWrite(data) => self.send_to_pty(&data),
                 TermEffect::TitleChanged(title) => {
                     self.window.set_title(&title);
                     self.lua_host.update_live_snapshot(|s| s.title = title.clone());
                     self.lua_host.fire_title(&title);
+                }
+                TermEffect::PwdChanged(pwd) => {
+                    self.lua_host.update_live_snapshot(|s| s.cwd = pwd);
                 }
                 TermEffect::Bell => {
                     self.lua_host.fire_bell();
@@ -309,13 +370,13 @@ impl AppState {
             match cmd {
                 LiveCommand::SetColors(colors) => {
                     self.config.colors = colors.clone();
-                    let _ = self.term.apply_colors(&colors);
+                    let _ = self.term.borrow_mut().apply_colors(&colors);
                     self.lua_host.update_live_snapshot(|s| s.colors = colors);
                 }
                 LiveCommand::SetOpacity(opacity) => {
                     self.config.window.opacity = opacity;
                     self.lua_host.update_live_snapshot(|s| s.opacity = opacity);
-                    self.term.mark_dirty();
+                    self.term.borrow_mut().mark_dirty();
                 }
                 LiveCommand::SetFontSize(size) => {
                     self.config.font.size = size;
@@ -337,10 +398,19 @@ impl AppState {
     fn reload_config(&mut self) {
         match self.lua_host.reload() {
             Ok((new_host, new_cfg)) => {
+                let term_for_lua = Rc::clone(&self.term);
+                new_host.set_screen_reader(Box::new(move |fmt, max_bytes| {
+                    term_for_lua
+                        .borrow()
+                        .screen_text(fmt, max_bytes)
+                        .map_err(|e| format!("screen_text failed: {e:?}"))
+                }));
                 self.lua_host = new_host;
                 self.config = new_cfg;
-                let _ = self.term.apply_colors(&self.config.colors);
-                self.term.set_default_cursor(self.config.cursor.style);
+                let mut t = self.term.borrow_mut();
+                let _ = t.apply_colors(&self.config.colors);
+                t.set_default_cursor(self.config.cursor.style);
+                drop(t);
                 self.reconfigure_font_and_grid();
             }
             Err(err) => {
@@ -375,8 +445,13 @@ impl AppState {
         let cols = (usable_w / metrics.width.max(1)).max(2) as u16;
         let rows = (usable_h / metrics.height.max(1)).max(1) as u16;
 
-        let changed = cols != self.term.cols() || rows != self.term.rows();
-        let _ = self.term.resize(cols, rows, metrics.width, metrics.height);
+        let changed = {
+            let mut t = self.term.borrow_mut();
+            let c = cols != t.cols() || rows != t.rows();
+            let _ = t.resize(cols, rows, metrics.width, metrics.height);
+            t.mark_dirty();
+            c
+        };
         let _ = self
             .pty
             .resize(cols, rows, metrics.width as u16, metrics.height as u16);
@@ -388,14 +463,13 @@ impl AppState {
             });
             self.lua_host.fire_resize(cols, rows, phys_w, phys_h);
         }
-        self.term.mark_dirty();
     }
 
     fn maybe_render(&mut self) {
         if !self.configured || self.frame_pending {
             return;
         }
-        let Ok(Some(frame)) = self.term.extract_frame(self.focused) else {
+        let Ok(Some(frame)) = self.term.borrow_mut().extract_frame(self.focused) else {
             return;
         };
 
@@ -447,7 +521,7 @@ impl AppState {
         if let Ok(mut pipe) = offer.receive(mime) {
             let mut text = String::new();
             if pipe.read_to_string(&mut text).is_ok() && !text.is_empty() {
-                let encoded = self.term.encode_paste(&text);
+                let encoded = self.term.borrow().encode_paste(&text);
                 self.send_to_pty(&encoded);
             }
         }
@@ -456,7 +530,8 @@ impl AppState {
     fn execute_action(&mut self, action: Action) {
         match action {
             Action::Copy => {
-                if let Some(text) = self.term.selected_text() {
+                let selected = self.term.borrow().selected_text();
+                if let Some(text) = selected {
                     self.set_clipboard(text);
                 }
             }
@@ -478,18 +553,20 @@ impl AppState {
                 self.reconfigure_font_and_grid();
             }
             Action::ScrollLines(n) => {
-                self.term.scroll_delta(n);
+                self.term.borrow_mut().scroll_delta(n);
             }
             Action::ScrollPageUp => {
-                let page = -(self.term.rows() as isize);
-                self.term.scroll_delta(page);
+                let mut t = self.term.borrow_mut();
+                let page = -(t.rows() as isize);
+                t.scroll_delta(page);
             }
             Action::ScrollPageDown => {
-                let page = self.term.rows() as isize;
-                self.term.scroll_delta(page);
+                let mut t = self.term.borrow_mut();
+                let page = t.rows() as isize;
+                t.scroll_delta(page);
             }
             Action::ScrollBottom => {
-                self.term.scroll_bottom();
+                self.term.borrow_mut().scroll_bottom();
             }
             Action::SendText(text) => {
                 self.send_to_pty(text.as_bytes());
@@ -508,9 +585,10 @@ impl AppState {
         let m = self.atlas.metrics();
         let col = (((px - pad_x as f32).max(0.0)) / m.width.max(1) as f32) as u16;
         let row = (((py - pad_y as f32).max(0.0)) / m.height.max(1) as f32) as u32;
+        let t = self.term.borrow();
         (
-            col.min(self.term.cols().saturating_sub(1)),
-            row.min(self.term.rows().saturating_sub(1) as u32),
+            col.min(t.cols().saturating_sub(1)),
+            row.min(t.rows().saturating_sub(1) as u32),
         )
     }
 
@@ -547,14 +625,15 @@ impl AppState {
             && !self.modifiers.shift
             && !is_modifier_keysym(event.keysym)
         {
-            self.term.clear_selection();
-            self.term.scroll_bottom();
+            let mut t = self.term.borrow_mut();
+            t.clear_selection();
+            t.scroll_bottom();
         }
 
         // 4. Encode via libghostty-vt KeyEncoder and write to PTY.
         let vt_k = keysym_to_vt_key(event.keysym);
         let unshifted = event.keysym.key_char();
-        let encoded = self.term.encode_key(
+        let encoded = self.term.borrow_mut().encode_key(
             vt_k,
             self.modifiers,
             event.utf8.as_deref(),
@@ -740,9 +819,12 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
     ) {
         self.last_serial = serial;
         self.focused = true;
-        let bytes = self.term.encode_focus(true);
+        let bytes = {
+            let mut t = self.term.borrow_mut();
+            t.mark_dirty();
+            t.encode_focus(true)
+        };
         self.send_to_pty(&bytes);
-        self.term.mark_dirty();
     }
 
     fn leave(
@@ -755,9 +837,12 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
     ) {
         self.last_serial = serial;
         self.focused = false;
-        let bytes = self.term.encode_focus(false);
+        let bytes = {
+            let mut t = self.term.borrow_mut();
+            t.mark_dirty();
+            t.encode_focus(false)
+        };
         self.send_to_pty(&bytes);
-        self.term.mark_dirty();
     }
 
     fn press_key(
@@ -845,8 +930,9 @@ impl PointerHandler for AppState {
 
             match ev.kind {
                 PointerEventKind::Motion { .. } => {
-                    if self.term.mouse_tracking_enabled() && !self.modifiers.shift {
-                        let bytes = self.term.encode_mouse(MouseInput {
+                    let tracking = self.term.borrow().mouse_tracking_enabled();
+                    if tracking && !self.modifiers.shift {
+                        let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
                             action: vt_mouse::Action::Motion,
                             button: None,
                             mods: self.modifiers,
@@ -861,7 +947,7 @@ impl PointerHandler for AppState {
                         self.send_to_pty(&bytes);
                     } else if self.left_pressed {
                         let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
-                        self.term.update_selection(col, row);
+                        self.term.borrow_mut().update_selection(col, row);
                     }
                 }
                 PointerEventKind::Press { button, serial, .. } => {
@@ -882,8 +968,9 @@ impl PointerHandler for AppState {
                         _ => None,
                     };
 
-                    if self.term.mouse_tracking_enabled() && !self.modifiers.shift {
-                        let bytes = self.term.encode_mouse(MouseInput {
+                    let tracking = self.term.borrow().mouse_tracking_enabled();
+                    if tracking && !self.modifiers.shift {
+                        let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
                             action: vt_mouse::Action::Press,
                             button: vt_btn,
                             mods: self.modifiers,
@@ -908,10 +995,11 @@ impl PointerHandler for AppState {
                         self.last_click_time = Some(now);
 
                         let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+                        let mut t = self.term.borrow_mut();
                         match self.click_count {
-                            1 => self.term.begin_selection(col, row),
-                            2 => self.term.select_word_at(col, row),
-                            _ => self.term.select_line_at(col, row),
+                            1 => t.begin_selection(col, row),
+                            2 => t.select_word_at(col, row),
+                            _ => t.select_line_at(col, row),
                         }
                     } else if button == BTN_MIDDLE {
                         self.paste_from_clipboard();
@@ -934,8 +1022,9 @@ impl PointerHandler for AppState {
                         }
                         _ => None,
                     };
-                    if self.term.mouse_tracking_enabled() && !self.modifiers.shift {
-                        let bytes = self.term.encode_mouse(MouseInput {
+                    let tracking = self.term.borrow().mouse_tracking_enabled();
+                    if tracking && !self.modifiers.shift {
+                        let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
                             action: vt_mouse::Action::Release,
                             button: vt_btn,
                             mods: self.modifiers,
@@ -961,14 +1050,15 @@ impl PointerHandler for AppState {
                         0
                     };
                     if steps != 0 {
-                        if self.term.mouse_tracking_enabled() && !self.modifiers.shift {
+                        let tracking = self.term.borrow().mouse_tracking_enabled();
+                        if tracking && !self.modifiers.shift {
                             let btn = if steps < 0 {
                                 vt_mouse::Button::Four
                             } else {
                                 vt_mouse::Button::Five
                             };
                             for _ in 0..steps.unsigned_abs() {
-                                let bytes = self.term.encode_mouse(MouseInput {
+                                let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
                                     action: vt_mouse::Action::Press,
                                     button: Some(btn),
                                     mods: self.modifiers,
@@ -983,7 +1073,7 @@ impl PointerHandler for AppState {
                                 self.send_to_pty(&bytes);
                             }
                         } else {
-                            self.term.scroll_delta((steps as isize) * 3);
+                            self.term.borrow_mut().scroll_delta((steps as isize) * 3);
                         }
                     }
                 }

@@ -48,6 +48,13 @@ pub struct FontConfig {
     pub fallback: Vec<String>,
     pub size: f32,
     pub line_height: f32,
+    /// Subtle stem thickening in logical pixels via swash `embolden` (0.0 = raw outlines).
+    pub thicken: f32,
+    /// Alpha gamma adjustment for monochrome text masks (~1.7 matches Kitty's default).
+    pub gamma: f32,
+    /// Procedurally render Unicode box drawing, block elements, and Powerline glyphs
+    /// to exact integer cell bounds for seamless borders.
+    pub box_drawing: bool,
 }
 
 impl Default for FontConfig {
@@ -61,7 +68,21 @@ impl Default for FontConfig {
             ],
             size: 13.0,
             line_height: 1.15,
+            thicken: 0.25,
+            gamma: 1.7,
+            box_drawing: true,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IpcConfig {
+    pub enabled: bool,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -248,6 +269,7 @@ pub struct Config {
     pub cursor: CursorConfig,
     pub window: WindowConfig,
     pub shell: ShellConfig,
+    pub ipc: IpcConfig,
     pub scrollback: usize,
     pub kitty_graphics_limit: usize,
     pub keys: HashMap<KeyCombo, Action>,
@@ -279,6 +301,7 @@ impl Default for Config {
             cursor: CursorConfig::default(),
             window: WindowConfig::default(),
             shell: ShellConfig::default(),
+            ipc: IpcConfig::default(),
             scrollback: 10_000,
             kitty_graphics_limit: 64 * 1024 * 1024, // 64 MiB
             keys,

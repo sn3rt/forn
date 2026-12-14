@@ -14,6 +14,7 @@ libc = "0.2"
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", features = ["kitty-graphics", "png"] }
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 raw-window-handle = "0.6"
+serde_json = "1"
 smithay-client-toolkit = { version = "0.21", features = ["calloop", "system", "xkbcommon"] }
 swash = "0.2"
 wayland-client = "0.31"
