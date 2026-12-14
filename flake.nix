@@ -138,6 +138,13 @@
 
           buildInputs = [ ghosttyLib ] ++ guiLibs;
 
+          # wgpu (ash) loads libvulkan.so.1 via dlopen rather than DT_NEEDED, so
+          # Nix's shrinkRpath strips vulkan-loader from RUNPATH during fixupPhase.
+          # Re-add it after fixup so nix build / nix run works on NixOS without a wrapper.
+          postFixup = ''
+            patchelf --add-rpath "${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ]}" "$out/bin/forn"
+          '';
+
           meta = {
             description = "Lightweight GPU-accelerated native Wayland terminal with libghostty-vt and Lua";
             mainProgram = "forn";
