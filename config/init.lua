@@ -40,6 +40,10 @@ forn.cursor = {
   blink = false,
 }
 
+forn.selection = {
+  copy_on_select = true, -- auto-copy selected text to clipboard on mouse release
+}
+
 forn.scrollback = 10000
 
 forn.colors = {

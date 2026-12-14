@@ -396,6 +396,8 @@ pub struct Term {
     cell_h: u32,
     default_cursor: CursorShape,
     selection_anchor: Option<(u16, u32)>,
+    selection_rectangle: bool,
+    had_selection: bool,
     uploaded_images: std::collections::HashMap<u32, u64>,
     cached_placements: Vec<KittyPlacement>,
     cached_rows: Vec<CachedRow>,
@@ -453,6 +455,9 @@ impl Term {
             .with_on_desktop_notification()?
             .with_on_clipboard_write()?;
 
+        let mut mouse_encoder = mouse::Encoder::new()?;
+        mouse_encoder.set_track_last_cell(true);
+
         let mut term = Self {
             terminal,
             render_state: RenderState::new()?,
@@ -460,7 +465,7 @@ impl Term {
             cell_iter: CellIterator::new()?,
             image_iter: ImageIterator::new()?,
             key_encoder: key::Encoder::new()?,
-            mouse_encoder: mouse::Encoder::new()?,
+            mouse_encoder,
             effects,
             shared_info,
             cols,
@@ -469,6 +474,8 @@ impl Term {
             cell_h,
             default_cursor,
             selection_anchor: None,
+            selection_rectangle: false,
+            had_selection: false,
             uploaded_images: std::collections::HashMap::new(),
             cached_placements: Vec::new(),
             cached_rows: Vec::new(),
@@ -773,9 +780,7 @@ impl Term {
 
     /// Returns whether the running program has enabled mouse tracking.
     pub fn mouse_tracking_enabled(&self) -> bool {
-        self.terminal.mode(Mode::NORMAL_MOUSE).unwrap_or(false)
-            || self.terminal.mode(Mode::BUTTON_MOUSE).unwrap_or(false)
-            || self.terminal.mode(Mode::ANY_MOUSE).unwrap_or(false)
+        self.terminal.is_mouse_tracking().unwrap_or(false)
     }
 
     /// Encode a pointer event if mouse tracking is active.
@@ -785,6 +790,7 @@ impl Term {
         }
         self.mouse_encoder
             .set_options_from_terminal(&self.terminal)
+            .set_track_last_cell(true)
             .set_any_button_pressed(input.any_button_pressed);
         let _ = self.mouse_encoder.set_size(mouse::EncoderSize {
             screen_width: input.screen_w,
@@ -858,8 +864,9 @@ impl Term {
 
     // -------------------------------------------------------------- selection
 
-    pub fn begin_selection(&mut self, col: u16, row: u32) {
+    pub fn begin_selection(&mut self, col: u16, row: u32, rectangle: bool) {
         self.selection_anchor = Some((col, row));
+        self.selection_rectangle = rectangle;
         let _ = self.terminal.set_selection(None);
         self.dirty_force = true;
     }
@@ -874,7 +881,7 @@ impl Term {
             self.terminal
                 .grid_ref(Point::Viewport(Coordinate { x: col, y: row })),
         ) {
-            let sel = self.terminal.select(start, end, false);
+            let sel = self.terminal.select(start, end, self.selection_rectangle);
             let _ = self.terminal.set_selection(Some(sel));
             self.dirty_force = true;
         }
@@ -923,6 +930,8 @@ impl Term {
         let mut formatter = Formatter::new(&self.terminal).ok()?;
         formatter
             .set_format(Format::Plain)
+            .ok()?
+            .set_unwrap(true)
             .ok()?
             .set_trim(true)
             .ok()?
@@ -992,10 +1001,14 @@ impl Term {
         let default_fg = from_vt_rgb(vt_colors.foreground);
         let default_bg = from_vt_rgb(vt_colors.background);
 
+        let has_selection = self.terminal.selection().ok().flatten().is_some();
+        let selection_changed = has_selection != self.had_selection;
         let rows_count = self.rows as usize;
         let full_rebuild = self.dirty_force
+            || selection_changed
             || matches!(dirty, Dirty::Full)
             || self.cached_rows.len() != rows_count;
+        self.had_selection = has_selection;
         if self.cached_rows.len() != rows_count {
             self.cached_rows.resize_with(rows_count, CachedRow::default);
         }
@@ -1605,5 +1618,113 @@ mod tests {
 
         // Clean again when no more VT writes occur.
         assert!(!term.extract_frame_into(true, &mut frame).unwrap());
+    }
+
+    #[test]
+    fn encodes_sgr_mouse_drag_with_button_and_deduplicates_same_cell() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(80, 24, 10, 20, &colors, CursorShape::Block, 1024 * 1024)
+            .expect("terminal init");
+
+        // Button-event mouse tracking (1002) + SGR format (1006), as used by hexe/krax/tmux.
+        term.write_vt(b"\x1b[?1002h\x1b[?1006h");
+        assert!(term.mouse_tracking_enabled());
+
+        // Press Left at cell (1, 1) -> pixel (15, 30) => 1-based (2, 2).
+        let press = term.encode_mouse(MouseInput {
+            action: mouse::Action::Press,
+            button: Some(mouse::Button::Left),
+            mods: KeyMods::default(),
+            x_px: 15.0,
+            y_px: 30.0,
+            screen_w: 800,
+            screen_h: 480,
+            pad_x: 0,
+            pad_y: 0,
+            any_button_pressed: true,
+        });
+        assert_eq!(press, b"\x1b[<0;2;2M");
+
+        // Sub-cell motion within cell (1, 1) is deduplicated by `track_last_cell`.
+        let same_cell = term.encode_mouse(MouseInput {
+            action: mouse::Action::Motion,
+            button: Some(mouse::Button::Left),
+            mods: KeyMods::default(),
+            x_px: 18.0,
+            y_px: 31.0,
+            screen_w: 800,
+            screen_h: 480,
+            pad_x: 0,
+            pad_y: 0,
+            any_button_pressed: true,
+        });
+        assert!(same_cell.is_empty(), "same-cell drag should be deduplicated: {same_cell:?}");
+
+        // Dragging into cell (3, 1) with `button: Some(Left)` emits SGR drag code 32 (not hover 35).
+        let drag = term.encode_mouse(MouseInput {
+            action: mouse::Action::Motion,
+            button: Some(mouse::Button::Left),
+            mods: KeyMods::default(),
+            x_px: 35.0,
+            y_px: 30.0,
+            screen_w: 800,
+            screen_h: 480,
+            pad_x: 0,
+            pad_y: 0,
+            any_button_pressed: true,
+        });
+        assert_eq!(drag, b"\x1b[<32;4;2M");
+
+        let release = term.encode_mouse(MouseInput {
+            action: mouse::Action::Release,
+            button: Some(mouse::Button::Left),
+            mods: KeyMods::default(),
+            x_px: 35.0,
+            y_px: 30.0,
+            screen_w: 800,
+            screen_h: 480,
+            pad_x: 0,
+            pad_y: 0,
+            any_button_pressed: false,
+        });
+        assert_eq!(release, b"\x1b[<0;4;2m");
+    }
+
+    #[test]
+    fn selects_normal_and_rectangular_text_on_alt_screen() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(40, 10, 8, 16, &colors, CursorShape::Block, 1024 * 1024)
+            .expect("terminal init");
+        let mut frame = FrameData::default();
+
+        // Enter alternate screen with a two-pane multiplexer layout separated by `│`.
+        term.write_vt(b"\x1b[?1049h\x1b[1;1Hleft-1 \xe2\x94\x82 right-1\x1b[2;1Hleft-2 \xe2\x94\x82 right-2");
+        assert!(term.is_alt_screen());
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+
+        // Rectangular selection over only the left pane (cols 0..=5, rows 0..=1).
+        term.begin_selection(0, 0, true);
+        term.update_selection(5, 1);
+        let rect_text = term.selected_text().expect("expected rectangular selection");
+        assert!(rect_text.contains("left-1") && rect_text.contains("left-2"));
+        assert!(!rect_text.contains("right-1"), "rect selection leaked across pane: {rect_text:?}");
+
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.selected));
+        assert!(!frame.cells.iter().any(|c| c.row == 0 && c.col == 10 && c.selected));
+
+        // An unrelated row update (e.g. a multiplexer status bar tick) preserves the selection.
+        term.write_vt(b"\x1b[5;1Htick");
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.selected));
+
+        // Clearing the selection (or overwriting a selected row) clears highlights cleanly
+        // with no stale `selected = true` cells remaining in `cached_rows`.
+        term.write_vt(b"\x1b[1;1HOVERWRITTEN");
+        if term.selected_text().is_some() {
+            term.clear_selection();
+        }
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert!(!frame.cells.iter().any(|c| c.selected), "stale selection highlight remained");
     }
 }

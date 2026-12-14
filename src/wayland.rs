@@ -67,6 +67,15 @@ enum PipeResult {
     Drop { mime: String, data: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerDrag {
+    None,
+    /// Host-terminal text selection latched at Press (stays active even if Shift is released mid-drag).
+    Selecting,
+    /// Mouse press forwarded to the PTY multiplexer/TUI; Motion sends `Some(btn)` for real SGR Drag.
+    Forwarded(vt_mouse::Button),
+}
+
 enum ShellSurface {
     Xdg(Window),
     Layer(LayerSurface),
@@ -339,6 +348,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         left_pressed: false,
         middle_pressed: false,
         right_pressed: false,
+        pointer_drag: PointerDrag::None,
         last_click_time: None,
         click_count: 0,
         start_time,
@@ -435,6 +445,7 @@ struct AppState {
     left_pressed: bool,
     middle_pressed: bool,
     right_pressed: bool,
+    pointer_drag: PointerDrag,
     last_click_time: Option<Instant>,
     click_count: u8,
     start_time: Instant,
@@ -1631,24 +1642,44 @@ impl PointerHandler for AppState {
                         continue;
                     }
                     self.update_cursor(false);
-                    let tracking = self.term.borrow().mouse_tracking_enabled();
-                    if tracking && !self.modifiers.shift {
-                        let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
-                            action: vt_mouse::Action::Motion,
-                            button: None,
-                            mods: self.modifiers,
-                            x_px: px,
-                            y_px: py,
-                            screen_w: phys_w,
-                            screen_h: phys_h,
-                            pad_x,
-                            pad_y,
-                            any_button_pressed: any_pressed,
-                        });
-                        self.send_to_pty(&bytes);
-                    } else if self.left_pressed {
-                        let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
-                        self.term.borrow_mut().update_selection(col, row);
+                    match self.pointer_drag {
+                        PointerDrag::Selecting => {
+                            let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+                            self.term.borrow_mut().update_selection(col, row);
+                        }
+                        PointerDrag::Forwarded(btn) => {
+                            let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
+                                action: vt_mouse::Action::Motion,
+                                button: Some(btn),
+                                mods: self.modifiers,
+                                x_px: px,
+                                y_px: py,
+                                screen_w: phys_w,
+                                screen_h: phys_h,
+                                pad_x,
+                                pad_y,
+                                any_button_pressed: true,
+                            });
+                            self.send_to_pty(&bytes);
+                        }
+                        PointerDrag::None => {
+                            let tracking = self.term.borrow().mouse_tracking_enabled();
+                            if tracking && !self.modifiers.shift {
+                                let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
+                                    action: vt_mouse::Action::Motion,
+                                    button: None,
+                                    mods: self.modifiers,
+                                    x_px: px,
+                                    y_px: py,
+                                    screen_w: phys_w,
+                                    screen_h: phys_h,
+                                    pad_x,
+                                    pad_y,
+                                    any_button_pressed: any_pressed,
+                                });
+                                self.send_to_pty(&bytes);
+                            }
+                        }
                     }
                 }
                 PointerEventKind::Press { button, serial, .. } => {
@@ -1720,6 +1751,9 @@ impl PointerHandler for AppState {
 
                     let tracking = self.term.borrow().mouse_tracking_enabled();
                     if tracking && !self.modifiers.shift {
+                        if let Some(btn) = vt_btn {
+                            self.pointer_drag = PointerDrag::Forwarded(btn);
+                        }
                         let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
                             action: vt_mouse::Action::Press,
                             button: vt_btn,
@@ -1734,6 +1768,7 @@ impl PointerHandler for AppState {
                         });
                         self.send_to_pty(&bytes);
                     } else if button == BTN_LEFT {
+                        self.pointer_drag = PointerDrag::Selecting;
                         let now = Instant::now();
                         if let Some(prev) = self.last_click_time
                             && now.duration_since(prev).as_millis() <= DOUBLE_CLICK_MS
@@ -1745,9 +1780,10 @@ impl PointerHandler for AppState {
                         self.last_click_time = Some(now);
 
                         let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+                        let rect = self.modifiers.alt;
                         let mut t = self.term.borrow_mut();
                         match self.click_count {
-                            1 => t.begin_selection(col, row),
+                            1 => t.begin_selection(col, row, rect),
                             2 => t.select_word_at(col, row),
                             _ => t.select_line_at(col, row),
                         }
@@ -1775,23 +1811,47 @@ impl PointerHandler for AppState {
                         }
                         _ => None,
                     };
-                    let tracking = self.term.borrow().mouse_tracking_enabled();
-                    if tracking && !self.modifiers.shift {
-                        let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
-                            action: vt_mouse::Action::Release,
-                            button: vt_btn,
-                            mods: self.modifiers,
-                            x_px: px,
-                            y_px: py,
-                            screen_w: phys_w,
-                            screen_h: phys_h,
-                            pad_x,
-                            pad_y,
-                            any_button_pressed: self.left_pressed
+                    match self.pointer_drag {
+                        PointerDrag::Selecting => {
+                            if button == BTN_LEFT {
+                                self.pointer_drag = PointerDrag::None;
+                                if self.config.selection.copy_on_select {
+                                    let selected = self.term.borrow().selected_text();
+                                    if let Some(text) = selected {
+                                        self.set_clipboard(text);
+                                        self.show_toast("Copied");
+                                    }
+                                }
+                            }
+                        }
+                        PointerDrag::Forwarded(_) => {
+                            let still_pressed = self.left_pressed
                                 || self.middle_pressed
-                                || self.right_pressed,
-                        });
-                        self.send_to_pty(&bytes);
+                                || self.right_pressed;
+                            let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
+                                action: vt_mouse::Action::Release,
+                                button: vt_btn,
+                                mods: self.modifiers,
+                                x_px: px,
+                                y_px: py,
+                                screen_w: phys_w,
+                                screen_h: phys_h,
+                                pad_x,
+                                pad_y,
+                                any_button_pressed: still_pressed,
+                            });
+                            self.send_to_pty(&bytes);
+                            self.pointer_drag = if self.left_pressed {
+                                PointerDrag::Forwarded(vt_mouse::Button::Left)
+                            } else if self.middle_pressed {
+                                PointerDrag::Forwarded(vt_mouse::Button::Middle)
+                            } else if self.right_pressed {
+                                PointerDrag::Forwarded(vt_mouse::Button::Right)
+                            } else {
+                                PointerDrag::None
+                            };
+                        }
+                        PointerDrag::None => {}
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {

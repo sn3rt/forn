@@ -638,6 +638,7 @@ fn build_forn_module(
     forn.set("live", live)?;
     forn.set("stream", stream)?;
     forn.set("fs", fs_tbl)?;
+    forn.set("selection", lua.create_table()?)?;
     forn.set("_handlers", handlers)?;
     forn.set("_callbacks", callbacks)?;
 
@@ -1188,6 +1189,13 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         }
     }
 
+    // `forn.selection = { copy_on_select = true }`
+    if let Some(sel) = forn.get::<Option<Table>>("selection").map_err(fmt_err)?
+        && let Some(cos) = sel.get::<Option<bool>>("copy_on_select").map_err(fmt_err)?
+    {
+        cfg.selection.copy_on_select = cos;
+    }
+
     // `forn.shell = { program = "/bin/zsh", args = { "-l" }, env = { FOO = "bar" }, working_directory = "..." }`
     if let Some(shell) = forn.get::<Option<Table>>("shell").map_err(fmt_err)? {
         if let Some(prog) = shell.get::<Option<String>>("program").map_err(fmt_err)? {
@@ -1616,6 +1624,33 @@ end)
 
         client_thread.join().unwrap();
         drop(server);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn selection_copy_on_select_defaults_true_and_can_be_toggled_in_lua() {
+        let (_, default_cfg) = LuaHost::load(None, true).unwrap();
+        assert!(default_cfg.selection.copy_on_select);
+
+        let tmp = std::env::temp_dir().join(format!("forn-sel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let init1 = tmp.join("init1.lua");
+        fs::write(&init1, "local forn = require('forn')\nforn.selection.copy_on_select = false\n")
+            .unwrap();
+        let (_, cfg1) = LuaHost::load(Some(&init1), true).unwrap();
+        assert!(!cfg1.selection.copy_on_select);
+
+        let init2 = tmp.join("init2.lua");
+        fs::write(
+            &init2,
+            "local forn = require('forn')\nforn.selection = { copy_on_select = false }\n",
+        )
+        .unwrap();
+        let (_, cfg2) = LuaHost::load(Some(&init2), true).unwrap();
+        assert!(!cfg2.selection.copy_on_select);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

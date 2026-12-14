@@ -397,10 +397,25 @@ pub fn normalize_key_name(name: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
+pub struct SelectionConfig {
+    /// Automatically copy selected text to the Wayland clipboard when finishing a mouse selection.
+    pub copy_on_select: bool,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> Self {
+        Self {
+            copy_on_select: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub font: FontConfig,
     pub colors: ColorConfig,
     pub cursor: CursorConfig,
+    pub selection: SelectionConfig,
     pub window: WindowConfig,
     pub shell: ShellConfig,
     pub ipc: IpcConfig,
@@ -439,6 +454,7 @@ impl Default for Config {
             font: FontConfig::default(),
             colors: ColorConfig::default(),
             cursor: CursorConfig::default(),
+            selection: SelectionConfig::default(),
             window: WindowConfig::default(),
             shell: ShellConfig::default(),
             ipc: IpcConfig::default(),
