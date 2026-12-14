@@ -53,10 +53,12 @@ use crate::lua::{KeyHookResult, LiveCommand, LuaHost};
 use crate::portal;
 use crate::pty::Pty;
 use crate::render::{FrameOverlays, Renderer};
-use crate::term::{MouseInput, ProgressInfo, ProgressKind, Term, TermEffect};
+use crate::term::{FrameData, MouseInput, ProgressInfo, ProgressKind, Term, TermEffect};
 
 const DOUBLE_CLICK_MS: u128 = 350;
 const TOAST_DURATION: Duration = Duration::from_millis(1600);
+const SYNC_OUTPUT_MAX_WAIT: Duration = Duration::from_millis(33);
+const PTY_READ_BUDGET_BYTES: usize = 256 * 1024;
 
 enum ShellSurface {
     Xdg(Window),
@@ -74,13 +76,6 @@ impl ShellSurface {
     fn set_title(&self, title: &str) {
         if let Self::Xdg(w) = self {
             w.set_title(title);
-        }
-    }
-
-    fn commit(&self) {
-        match self {
-            Self::Xdg(w) => w.commit(),
-            Self::Layer(l) => l.commit(),
         }
     }
 }
@@ -264,11 +259,13 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         });
     }
 
-    if let Ok(signals) = Signals::new(&[Signal::SIGUSR1]) {
-        let _ = loop_handle.insert_source(signals, |ev, _, state: &mut AppState| {
-            if ev.signal() == Signal::SIGUSR1 {
-                state.reload_config();
+    if let Ok(signals) = Signals::new(&[Signal::SIGUSR1, Signal::SIGCHLD]) {
+        let _ = loop_handle.insert_source(signals, |ev, _, state: &mut AppState| match ev.signal() {
+            Signal::SIGUSR1 => state.reload_config(),
+            Signal::SIGCHLD if state.pty.try_wait().is_some() => {
+                state.should_exit = true;
             }
+            _ => {}
         });
     }
 
@@ -317,10 +314,12 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         click_count: 0,
         start_time,
         last_bell_time: None,
+        sync_output_since: None,
         progress: None,
         hint_mode: HintMode::default(),
         search_input: String::new(),
         toast: None,
+        frame_data: FrameData::default(),
         config,
         lua_host,
         atlas,
@@ -331,29 +330,22 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     };
 
     while !state.should_exit {
-        let needs_fast_tick = state
+        let timeout = state.next_dispatch_timeout();
+        event_loop
+            .dispatch(timeout, &mut state)
+            .map_err(|e| format!("event loop error: {e}"))?;
+
+        if state
             .ipc_server
             .as_ref()
             .is_some_and(IpcServer::has_active_clients)
-            || state.needs_animation_tick();
-        let timeout = if needs_fast_tick {
-            Duration::from_millis(8)
-        } else {
-            Duration::from_millis(16)
-        };
-        event_loop
-            .dispatch(Some(timeout), &mut state)
-            .map_err(|e| format!("event loop error: {e}"))?;
-
-        state.poll_ipc();
+        {
+            state.poll_ipc();
+        }
         state.flush_pty_writes();
         state.process_live_commands();
         state.maybe_expire_toast();
         state.maybe_render();
-
-        if state.pty.try_wait().is_some() {
-            state.should_exit = true;
-        }
     }
 
     Ok(())
@@ -410,10 +402,12 @@ struct AppState {
     click_count: u8,
     start_time: Instant,
     last_bell_time: Option<Instant>,
+    sync_output_since: Option<Instant>,
     progress: Option<ProgressInfo>,
     hint_mode: HintMode,
     search_input: String,
     toast: Option<(String, Instant)>,
+    frame_data: FrameData,
     config: Config,
     lua_host: LuaHost,
     atlas: FontAtlas,
@@ -454,9 +448,34 @@ impl AppState {
             {
                 return true;
             }
-            return true;
+            let now_secs = self.start_time.elapsed().as_secs_f32();
+            if self.renderer.post_animation_active(now_secs) {
+                return true;
+            }
         }
         false
+    }
+
+    /// Compute the optimal `calloop` sleep timeout: blocks indefinitely (`None`, 0% idle CPU)
+    /// when nothing is animating or pending, waking immediately on Wayland/PTY/IPC/signal events.
+    fn next_dispatch_timeout(&self) -> Option<Duration> {
+        if self.pty.has_pending_write()
+            || self
+                .ipc_server
+                .as_ref()
+                .is_some_and(IpcServer::has_active_clients)
+            || self.sync_output_since.is_some()
+        {
+            return Some(Duration::from_millis(8));
+        }
+        if self.needs_animation_tick() {
+            return Some(Duration::from_millis(16));
+        }
+        if let Some((_, ts)) = &self.toast {
+            let rem = TOAST_DURATION.saturating_sub(ts.elapsed());
+            return Some(rem.max(Duration::from_millis(1)));
+        }
+        None
     }
 
     fn physical_size(&self) -> (u32, u32) {
@@ -484,11 +503,13 @@ impl AppState {
 
     fn on_pty_readable(&mut self) {
         let mut buf = [0u8; 32 * 1024];
-        loop {
+        let mut total_read = 0usize;
+        while total_read < PTY_READ_BUDGET_BYTES {
             match self.pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     self.term.borrow_mut().write_vt(&buf[..n]);
+                    total_read += n;
                 }
                 Err(_) => {
                     self.should_exit = true;
@@ -698,12 +719,32 @@ impl AppState {
         if !self.configured || self.frame_pending {
             return;
         }
+
+        // Honor DEC mode 2026 (Synchronized Output) used by TUIs like `hexe` so we
+        // don't render torn partial frames or waste GPU/CPU work mid-redraw.
+        if self.term.borrow().is_sync_output_active() {
+            let since = *self.sync_output_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < SYNC_OUTPUT_MAX_WAIT {
+                return;
+            }
+        } else {
+            self.sync_output_since = None;
+        }
+
         if self.needs_animation_tick() {
             self.term.borrow_mut().mark_dirty();
         }
-        let Ok(Some(frame)) = self.term.borrow_mut().extract_frame(self.focused) else {
-            return;
+        let dirty = match self
+            .term
+            .borrow_mut()
+            .extract_frame_into(self.focused, &mut self.frame_data)
+        {
+            Ok(d) => d,
+            Err(_) => return,
         };
+        if !dirty {
+            return;
+        }
 
         let hud_pills = self.build_hud_pills();
         let visible_hints = self.hint_mode.visible_hints();
@@ -726,18 +767,28 @@ impl AppState {
             bell_age_secs,
         };
 
-        if let Err(err) = self
-            .renderer
-            .draw(&frame, &mut self.atlas, &self.config.colors, &overlays)
-        {
-            eprintln!("forn: render error: {err}");
-            return;
-        }
-
+        // Queue `wl_surface.frame` right before `queue.present()` so Vulkan WSI's
+        // `vkQueuePresentKHR` commits both the new buffer and the frame callback
+        // atomically (avoiding a redundant empty `wl_surface.commit()` after present).
         let surf = self.shell_surface.wl_surface();
-        surf.frame(&self.qh, FrameCallbackData(surf.clone()));
-        self.shell_surface.commit();
-        self.frame_pending = true;
+        let qh = &self.qh;
+        match self.renderer.draw(
+            &self.frame_data,
+            &mut self.atlas,
+            &self.config.colors,
+            &overlays,
+            || {
+                surf.frame(qh, FrameCallbackData(surf.clone()));
+            },
+        ) {
+            Ok(true) => {
+                self.frame_pending = true;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("forn: render error: {err}");
+            }
+        }
     }
 
     fn set_clipboard(&mut self, text: String) {

@@ -2,15 +2,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
+use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::ShapeContext;
 use swash::zeno::Format;
-use swash::FontRef;
 
 use crate::boxdraw;
 use crate::config::{FontConfig, SymbolMapRule};
 
-pub const ATLAS_SIZE: u32 = 1024;
+pub const ATLAS_SIZE: u32 = 2048;
+const MAX_SHAPED_RUN_CACHE: usize = 4096;
+const ASCII_START: u32 = 0x20;
+const ASCII_COUNT: usize = 96; // 0x20..0x80
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
@@ -24,6 +27,14 @@ struct ShapedGlyphKey {
     face_idx: usize,
     gid: u16,
     synthetic_bold: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapeRunKey {
+    bold: bool,
+    italic: bool,
+    text: String,
+    widths: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +95,30 @@ struct CompiledSymbolRule {
     face_idx: usize,
 }
 
+/// Fast heuristic: does a single character potentially participate in an OpenType
+/// programming ligature or complex script shaping when adjacent to other characters?
+#[inline]
+pub fn char_may_ligate(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0x80 {
+        // ASCII letters/digits/space never start programming ligatures on their own;
+        // operator/punctuation symbols (`->`, `=>`, `!=`, `::`, `<=`, `||`, `/*`, etc.) do.
+        !ch.is_ascii_alphanumeric() && ch != ' '
+    } else {
+        // Non-Latin scripts (Arabic, Indic, Thai, etc.) or combining marks may need shaping;
+        // single Nerd Font / Latin-ext / box-drawing glyphs do not.
+        matches!(
+            cp,
+            0x0300..=0x036F // Combining Diacritical Marks
+            | 0x0590..=0x10FF // Hebrew, Arabic, Syriac, Indic, Thai, Lao, Tibetan, Myanmar
+            | 0x1700..=0x1DFF // Tagalog..Combining Diacritical Supplement
+            | 0x200C..=0x200D // ZWNJ / ZWJ
+            | 0xFE00..=0xFE0F // Variation Selectors
+            | 0xFE20..=0xFE2F // Combining Half Marks
+        )
+    }
+}
+
 /// Pure-Rust font loader + OpenType shaper (`swash::shape`) + glyph rasterizer
 /// + dynamic RGBA8 shelf atlas (`fontdb` + `swash`).
 pub struct FontAtlas {
@@ -105,10 +140,17 @@ pub struct FontAtlas {
     box_drawing: bool,
     ligatures: bool,
     metrics: CellMetrics,
-    cache: HashMap<GlyphKey, CachedGlyph>,
-    shaped_cache: HashMap<ShapedGlyphKey, CachedGlyph>,
+    /// O(1) flat cache for printable ASCII `0x20..0x80` × 4 `(bold, italic)` styles.
+    /// Outer `Option` = populated?, inner `Option` = glyph present (or cached miss).
+    ascii_cache: [Option<Option<CachedGlyph>>; ASCII_COUNT * 4],
+    /// Non-ASCII glyph cache (also caches `None` misses so missing glyphs never re-scan fonts).
+    cache: HashMap<GlyphKey, Option<CachedGlyph>>,
+    shaped_cache: HashMap<ShapedGlyphKey, Option<CachedGlyph>>,
+    /// Cached OpenType-shaped text runs so static/repeating TUI runs never re-run `swash::shape`.
+    run_cache: HashMap<ShapeRunKey, Vec<ShapedGlyph>>,
     pending_uploads: Vec<AtlasUpload>,
     atlas_cleared: bool,
+    needs_reset_before_frame: bool,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -142,10 +184,13 @@ impl FontAtlas {
                 height: 18,
                 baseline: 14,
             },
+            ascii_cache: [None; ASCII_COUNT * 4],
             cache: HashMap::new(),
             shaped_cache: HashMap::new(),
+            run_cache: HashMap::new(),
             pending_uploads: Vec::new(),
             atlas_cleared: true,
+            needs_reset_before_frame: false,
             shelf_x: 1,
             shelf_y: 1,
             shelf_h: 0,
@@ -186,7 +231,8 @@ impl FontAtlas {
 
         // Compile per-Unicode-range symbol_map rules first.
         for rule in &cfg.symbol_map {
-            if let Some(face_idx) = self.load_face_idx(&rule.family, Weight::NORMAL, Style::Normal) {
+            if let Some(face_idx) = self.load_face_idx(&rule.family, Weight::NORMAL, Style::Normal)
+            {
                 self.symbol_rules.push(CompiledSymbolRule {
                     rule: rule.clone(),
                     face_idx,
@@ -210,6 +256,15 @@ impl FontAtlas {
         self.reset_atlas();
     }
 
+    /// Must be called at the start of a frame so any deferred atlas reset happens
+    /// cleanly before new `GlyphInstance` UVs are emitted.
+    pub fn begin_frame(&mut self) {
+        if self.needs_reset_before_frame {
+            self.reset_atlas();
+            self.needs_reset_before_frame = false;
+        }
+    }
+
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
     }
@@ -230,40 +285,64 @@ impl FontAtlas {
         std::mem::take(&mut self.pending_uploads)
     }
 
-    /// Look up or rasterize a single character (including procedural box-drawing & `symbol_map`).
-    pub fn get_or_rasterize(&mut self, key: GlyphKey) -> Option<CachedGlyph> {
-        if let Some(&cached) = self.cache.get(&key) {
-            return Some(cached);
+    #[inline]
+    fn ascii_slot(ch: char, bold: bool, italic: bool) -> Option<usize> {
+        let cp = ch as u32;
+        if (ASCII_START..ASCII_START + ASCII_COUNT as u32).contains(&cp) {
+            let style = (usize::from(bold) << 1) | usize::from(italic);
+            Some(style * ASCII_COUNT + (cp - ASCII_START) as usize)
+        } else {
+            None
         }
-        if key.ch.is_control() || key.ch == ' ' {
+    }
+
+    /// Look up or rasterize a single character (including procedural box-drawing & `symbol_map`).
+    /// Printable ASCII hits a flat O(1) array with zero hashing; missing glyphs are cached as `None`.
+    #[inline]
+    pub fn get_or_rasterize(&mut self, key: GlyphKey) -> Option<CachedGlyph> {
+        if key.ch == ' ' || key.ch.is_control() {
             return None;
         }
 
+        if let Some(slot) = Self::ascii_slot(key.ch, key.bold, key.italic) {
+            if let Some(cached) = self.ascii_cache[slot] {
+                return cached;
+            }
+            let entry = self.rasterize_char(key);
+            self.ascii_cache[slot] = Some(entry);
+            return entry;
+        }
+
+        if let Some(&cached) = self.cache.get(&key) {
+            return cached;
+        }
+        let entry = self.rasterize_char(key);
+        self.cache.insert(key, entry);
+        entry
+    }
+
+    fn rasterize_char(&mut self, key: GlyphKey) -> Option<CachedGlyph> {
         if self.box_drawing
             && boxdraw::is_box_drawing(key.ch)
             && let Some(rgba) = boxdraw::rasterize(key.ch, self.metrics.width, self.metrics.height)
         {
-            let entry = self.pack_into_atlas(
+            return self.pack_into_atlas(
                 rgba,
                 self.metrics.width,
                 self.metrics.height,
                 0,
                 self.metrics.baseline,
                 false,
-            )?;
-            self.cache.insert(key, entry);
-            return Some(entry);
+            );
         }
 
         let (face_idx, gid) = self.resolve_face_for_char(key.ch, key.bold, key.italic)?;
         let synthetic_bold = key.bold && !self.has_distinct_bold;
-        let entry = self.get_or_rasterize_gid(face_idx, gid, synthetic_bold)?;
-        self.cache.insert(key, entry);
-        Some(entry)
+        self.get_or_rasterize_gid(face_idx, gid, synthetic_bold)
     }
 
-    /// Shape a contiguous same-style run of terminal cells via `swash::shape`,
-    /// unlocking OpenType programming ligatures (`=>`, `!=`, `->`, `::`),
+    /// Shape a contiguous same-style run of terminal cells via `swash::shape` (cached by run
+    /// contents), unlocking OpenType programming ligatures (`=>`, `!=`, `->`, `::`),
     /// combining marks, and multi-codepoint ZWJ emoji clusters.
     pub fn shape_run(
         &mut self,
@@ -271,11 +350,48 @@ impl FontAtlas {
         cell_widths: &[u8],
         bold: bool,
         italic: bool,
-    ) -> Vec<ShapedGlyph> {
+    ) -> &[ShapedGlyph] {
         if cell_texts.is_empty() {
-            return Vec::new();
+            return &[];
         }
 
+        let mut full = String::with_capacity(cell_texts.len() * 2);
+        for txt in cell_texts {
+            if txt.is_empty() {
+                full.push(' ');
+            } else {
+                full.push_str(txt);
+            }
+        }
+
+        let run_key = ShapeRunKey {
+            bold,
+            italic,
+            text: full,
+            widths: cell_widths.to_vec(),
+        };
+
+        if self.run_cache.contains_key(&run_key) {
+            return self.run_cache.get(&run_key).map_or(&[], Vec::as_slice);
+        }
+
+        let shaped = self.shape_run_uncached(&run_key.text, cell_texts, cell_widths, bold, italic);
+
+        if self.run_cache.len() >= MAX_SHAPED_RUN_CACHE {
+            self.run_cache.clear();
+        }
+        self.run_cache.insert(run_key.clone(), shaped);
+        self.run_cache.get(&run_key).map_or(&[], Vec::as_slice)
+    }
+
+    fn shape_run_uncached(
+        &mut self,
+        full: &str,
+        cell_texts: &[&str],
+        cell_widths: &[u8],
+        bold: bool,
+        italic: bool,
+    ) -> Vec<ShapedGlyph> {
         // Choose face for the run: check symbol_map for first char, else styled primary face.
         let first_ch = cell_texts
             .iter()
@@ -303,17 +419,13 @@ impl FontAtlas {
             return self.shape_cells_individually(cell_texts, cell_widths, bold, italic);
         }
 
-        // Concatenate cell strings while recording each byte offset -> cell column.
-        let mut full = String::new();
+        // Record each cell's byte offset in `full` -> cell column.
         let mut byte_to_col: Vec<(usize, u32)> = Vec::with_capacity(cell_texts.len());
+        let mut byte_off: usize = 0;
         let mut col: u32 = 0;
         for (txt, &w) in cell_texts.iter().zip(cell_widths.iter()) {
-            byte_to_col.push((full.len(), col));
-            if txt.is_empty() {
-                full.push(' ');
-            } else {
-                full.push_str(txt);
-            }
+            byte_to_col.push((byte_off, col));
+            byte_off += if txt.is_empty() { 1 } else { txt.len() };
             col += w as u32;
         }
 
@@ -335,7 +447,7 @@ impl FontAtlas {
                 builder = builder.features(&[("calt", 0u16), ("liga", 0u16), ("clig", 0u16)]);
             }
             let mut shaper = builder.build();
-            shaper.add_str(&full);
+            shaper.add_str(full);
             shaper.shape_with(|cluster| {
                 let byte_pos = cluster.source.start as usize;
                 let start_col = match byte_to_col.binary_search_by_key(&byte_pos, |&(b, _)| b) {
@@ -345,12 +457,7 @@ impl FontAtlas {
                 let mut pen_x = 0.0_f32;
                 for g in cluster.glyphs {
                     if g.id != 0 {
-                        raw_glyphs.push((
-                            g.id,
-                            start_col as f32 + pen_x / cell_w,
-                            g.x,
-                            -g.y,
-                        ));
+                        raw_glyphs.push((g.id, start_col as f32 + pen_x / cell_w, g.x, -g.y));
                     }
                     pen_x += g.advance;
                 }
@@ -407,7 +514,8 @@ impl FontAtlas {
                         y_offset: 0.0,
                     });
                 }
-            } else if let Some((face_idx, _)) = self.resolve_face_for_char(first_ch, bold, italic) {
+            } else if let Some((face_idx, _)) = self.resolve_face_for_char(first_ch, bold, italic)
+            {
                 // Multi-codepoint grapheme cluster (combining mark or ZWJ emoji): shape it with swash.
                 let mut raw: Vec<(u16, f32, f32, f32)> = Vec::new();
                 if let Some(font) = self.faces[face_idx].as_font_ref() {
@@ -451,16 +559,24 @@ impl FontAtlas {
             synthetic_bold,
         };
         if let Some(&cached) = self.shaped_cache.get(&key) {
-            return Some(cached);
+            return cached;
         }
 
         let embolden = (self.thicken + if synthetic_bold { 0.5 } else { 0.0 }) * self.scale_factor;
         let font = self.faces.get(face_idx)?.as_font_ref()?;
-        let (rgba, width, height, left, top, is_color) =
-            render_glyph(&mut self.scale_ctx, font, gid, self.px_size, embolden, self.gamma)?;
-        let entry = self.pack_into_atlas(rgba, width, height, left, top, is_color)?;
+        let entry = render_glyph(
+            &mut self.scale_ctx,
+            font,
+            gid,
+            self.px_size,
+            embolden,
+            self.gamma,
+        )
+        .and_then(|(rgba, width, height, left, top, is_color)| {
+            self.pack_into_atlas(rgba, width, height, left, top, is_color)
+        });
         self.shaped_cache.insert(key, entry);
-        Some(entry)
+        entry
     }
 
     fn pack_into_atlas(
@@ -482,7 +598,10 @@ impl FontAtlas {
             self.shelf_h = 0;
         }
         if self.shelf_y + height + 1 >= ATLAS_SIZE {
-            self.reset_atlas();
+            // Defer atlas wipe to the start of the next frame so glyphs already
+            // emitted for this frame keep valid UV coordinates.
+            self.needs_reset_before_frame = true;
+            return None;
         }
 
         let x = self.shelf_x;
@@ -510,8 +629,10 @@ impl FontAtlas {
     }
 
     fn reset_atlas(&mut self) {
+        self.ascii_cache = [None; ASCII_COUNT * 4];
         self.cache.clear();
         self.shaped_cache.clear();
+        self.run_cache.clear();
         self.pending_uploads.clear();
         self.shelf_x = 1;
         self.shelf_y = 1;
@@ -695,7 +816,9 @@ fn render_glyph(
     let adjust_alpha = |a: u8| -> u8 {
         match inv_gamma {
             Some(ig) if a > 0 && a < 255 => {
-                (((a as f32 / 255.0).powf(ig)) * 255.0).round().clamp(0.0, 255.0) as u8
+                (((a as f32 / 255.0).powf(ig)) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
             }
             _ => a,
         }
@@ -772,9 +895,15 @@ mod tests {
                 "expected thickened/gamma ink ({thickened_sum}) > raw ({raw_sum})"
             );
 
-            // Shape a multi-character run (e.g. `=> !=`) via swash::shape.
-            let shaped = atlas.shape_run(&["=", ">", " ", "!", "="], &[1, 1, 1, 1, 1], false, false);
-            assert!(!shaped.is_empty());
+            // Shape a multi-character run (e.g. `=> !=`) via swash::shape and verify cache hit.
+            let len1 = atlas
+                .shape_run(&["=", ">", " ", "!", "="], &[1, 1, 1, 1, 1], false, false)
+                .len();
+            let len2 = atlas
+                .shape_run(&["=", ">", " ", "!", "="], &[1, 1, 1, 1, 1], false, false)
+                .len();
+            assert!(len1 > 0 && len1 == len2);
+            assert!(!atlas.run_cache.is_empty());
         }
 
         // Procedural box-drawing fills exact cell bounds.

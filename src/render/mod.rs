@@ -10,9 +10,9 @@ use wgpu::util::DeviceExt;
 
 use crate::boxdraw;
 use crate::config::{ColorConfig, CursorShape, Rgb};
-use crate::font::{ATLAS_SIZE, FontAtlas, GlyphKey};
+use crate::font::{ATLAS_SIZE, FontAtlas, GlyphKey, char_may_ligate};
 use crate::hints::Hint;
-use crate::term::{FrameData, KittyImagePixels, KittyLayer, ProgressInfo, ProgressKind};
+use crate::term::{CellText, FrameData, KittyImagePixels, KittyLayer, ProgressInfo, ProgressKind};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -69,6 +69,86 @@ struct GpuImage {
     height: u32,
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+}
+
+/// Persistent CPU vector + growable GPU vertex buffer (zero `vkCreateBuffer` per frame).
+struct GpuInstanceBuf<T: Pod> {
+    cpu: Vec<T>,
+    gpu: Option<wgpu::Buffer>,
+    capacity_bytes: u64,
+    label: &'static str,
+}
+
+impl<T: Pod> GpuInstanceBuf<T> {
+    fn new(label: &'static str) -> Self {
+        Self {
+            cpu: Vec::new(),
+            gpu: None,
+            capacity_bytes: 0,
+            label,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cpu.clear();
+    }
+
+    fn push(&mut self, val: T) {
+        self.cpu.push(val);
+    }
+
+    fn len(&self) -> u32 {
+        self.cpu.len() as u32
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.cpu.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.cpu);
+        let needed = bytes.len() as u64;
+        if self.gpu.is_none() || needed > self.capacity_bytes {
+            let new_cap = needed.next_power_of_two().max(4096);
+            self.gpu = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: new_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity_bytes = new_cap;
+        }
+        if let Some(ref buf) = self.gpu {
+            queue.write_buffer(buf, 0, bytes);
+        }
+    }
+
+    fn slice(&self) -> Option<(wgpu::BufferSlice<'_>, u32)> {
+        if self.cpu.is_empty() {
+            return None;
+        }
+        let bytes_len = (std::mem::size_of_val(self.cpu.as_slice())) as u64;
+        self.gpu
+            .as_ref()
+            .map(|b| (b.slice(0..bytes_len), self.cpu.len() as u32))
+    }
+}
+
+#[inline]
+fn push_bg_rect(buf: &mut GpuInstanceBuf<RectInstance>, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+    if let Some(last) = buf.cpu.last_mut()
+        && (last.pos[1] - y).abs() < 0.25
+        && (last.size[1] - h).abs() < 0.25
+        && last.color == color
+        && ((last.pos[0] + last.size[0]) - x).abs() < 0.5
+    {
+        last.size[0] += w;
+        return;
+    }
+    buf.push(RectInstance {
+        pos: [x, y],
+        size: [w, h],
+        color,
+    });
 }
 
 /// Optional GPU HUD, layout padding/opacity & effect overlays passed into each rendered frame.
@@ -148,6 +228,13 @@ pub struct Renderer {
     glyph_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     gpu_images: HashMap<u32, GpuImage>,
+    bg_buf: GpuInstanceBuf<RectInstance>,
+    fg_buf: GpuInstanceBuf<RectInstance>,
+    glyph_buf: GpuInstanceBuf<GlyphInstance>,
+    ov_rect_buf: GpuInstanceBuf<RectInstance>,
+    ov_glyph_buf: GpuInstanceBuf<GlyphInstance>,
+    img_buf: GpuInstanceBuf<ImageInstance>,
+    img_draw_ids: Vec<(u32, u32)>,
     post: Option<PostProcessState>,
     last_cursor_pos: [f32; 2],
     prev_cursor_pos: [f32; 2],
@@ -190,21 +277,21 @@ impl Renderer {
 
         let adapter = if force_sw {
             pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
+                power_preference: wgpu::PowerPreference::None,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: true,
                 apply_limit_buckets: false,
             }))
         } else {
             pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
+                power_preference: wgpu::PowerPreference::None,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             }))
             .or_else(|_| {
                 pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
+                    power_preference: wgpu::PowerPreference::None,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: true,
                     apply_limit_buckets: false,
@@ -212,6 +299,14 @@ impl Renderer {
             })
         }
         .map_err(|e| format!("no compatible Vulkan GPU adapter found: {e}"))?;
+
+        let adapter_info = adapter.get_info();
+        if adapter_info.device_type == wgpu::DeviceType::Cpu && !force_sw {
+            eprintln!(
+                "forn: warning: using CPU software Vulkan adapter '{}' (expect higher CPU usage; check GPU Vulkan ICD)",
+                adapter_info.name
+            );
+        }
 
         let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("forn-device"),
@@ -245,7 +340,11 @@ impl Renderer {
             caps.alpha_modes[0]
         };
 
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+        // Prefer non-blocking tear-free Mailbox on Wayland (wl_surface.frame already paces
+        // frames to compositor vblank), falling back to Fifo.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
             wgpu::PresentMode::Fifo
         } else {
             caps.present_modes[0]
@@ -508,15 +607,27 @@ impl Renderer {
             glyph_pipeline,
             image_pipeline,
             gpu_images: HashMap::new(),
+            bg_buf: GpuInstanceBuf::new("bg-rects"),
+            fg_buf: GpuInstanceBuf::new("fg-rects"),
+            glyph_buf: GpuInstanceBuf::new("glyphs"),
+            ov_rect_buf: GpuInstanceBuf::new("ov-rects"),
+            ov_glyph_buf: GpuInstanceBuf::new("ov-glyphs"),
+            img_buf: GpuInstanceBuf::new("kitty-imgs"),
+            img_draw_ids: Vec::new(),
             post: None,
             last_cursor_pos: [0.0, 0.0],
             prev_cursor_pos: [0.0, 0.0],
-            last_cursor_move_time: 0.0,
+            last_cursor_move_time: -100.0,
         })
     }
 
     pub fn has_post_shader(&self) -> bool {
         self.post.is_some()
+    }
+
+    /// Returns `true` while a post-process shader cursor-trail animation is actively decaying.
+    pub fn post_animation_active(&self, time_secs: f32) -> bool {
+        self.post.is_some() && (time_secs - self.last_cursor_move_time) < 0.25
     }
 
     /// Install or clear a custom WGSL post-process fragment shader (`forn.window.shader`).
@@ -719,13 +830,16 @@ impl Renderer {
 
     /// Render a terminal frame snapshot (plus progress/hints/HUD overlays and optional
     /// WGSL post-process pass) to the Wayland surface.
+    /// Returns `Ok(true)` if a swapchain frame was presented, or `Ok(false)` if skipped.
     pub fn draw(
         &mut self,
         frame: &FrameData,
         atlas: &mut FontAtlas,
         colors: &ColorConfig,
         overlays: &FrameOverlays<'_>,
-    ) -> Result<(), String> {
+        on_before_present: impl FnOnce(),
+    ) -> Result<bool, String> {
+        atlas.begin_frame();
         let pad_x = overlays.pad_x;
         let pad_y = overlays.pad_y;
         let opacity = overlays.opacity;
@@ -742,16 +856,22 @@ impl Renderer {
         let ch = metrics.height as f32;
         let baseline = metrics.baseline as f32;
         let inv = 1.0 / ATLAS_SIZE as f32;
+        let box_drawing = atlas.box_drawing_enabled();
+        let ligatures = atlas.ligatures_enabled();
 
-        let mut bg_rects: Vec<RectInstance> = Vec::with_capacity(frame.cells.len() + 32);
-        let mut fg_rects: Vec<RectInstance> = Vec::new();
-        let mut glyphs: Vec<GlyphInstance> = Vec::with_capacity(frame.cells.len() + 64);
-        let mut overlay_rects: Vec<RectInstance> = Vec::new();
-        let mut overlay_glyphs: Vec<GlyphInstance> = Vec::new();
+        self.bg_buf.clear();
+        self.fg_buf.clear();
+        self.glyph_buf.clear();
+        self.ov_rect_buf.clear();
+        self.ov_glyph_buf.clear();
 
-        // 1. Cell backgrounds, underlines, strikethroughs & shaped text runs
+        // 1. Cell backgrounds (horizontally coalesced), decorations & fast-path/shaped glyphs
         let mut i = 0;
-        while i < frame.cells.len() {
+        let cells_len = frame.cells.len();
+        let mut run_texts: Vec<String> = Vec::new();
+        let mut run_widths: Vec<u8> = Vec::new();
+
+        while i < cells_len {
             let cell = &frame.cells[i];
             if cell.flags.wide_spacer {
                 i += 1;
@@ -763,17 +883,9 @@ impl Renderer {
             let cell_span = cw * cell.width_cells as f32;
 
             if cell.selected {
-                bg_rects.push(RectInstance {
-                    pos: [x, y],
-                    size: [cell_span, ch],
-                    color: colors.selection_bg.to_f32_rgba(1.0),
-                });
+                push_bg_rect(&mut self.bg_buf, x, y, cell_span, ch, colors.selection_bg.to_f32_rgba(1.0));
             } else if let Some(bg) = cell.bg {
-                bg_rects.push(RectInstance {
-                    pos: [x, y],
-                    size: [cell_span, ch],
-                    color: bg.to_f32_rgba(1.0),
-                });
+                push_bg_rect(&mut self.bg_buf, x, y, cell_span, ch, bg.to_f32_rgba(1.0));
             }
 
             let fg_rgb = if cell.selected {
@@ -786,7 +898,7 @@ impl Renderer {
 
             if cell.flags.underline {
                 let uy = (y + baseline + 2.0).min(y + ch - 1.0);
-                fg_rects.push(RectInstance {
+                self.fg_buf.push(RectInstance {
                     pos: [x, uy],
                     size: [cell_span, 1.0_f32.max(ch * 0.06)],
                     color: fg_rgba,
@@ -794,26 +906,36 @@ impl Renderer {
             }
             if cell.flags.strikethrough {
                 let sy = y + ch * 0.5;
-                fg_rects.push(RectInstance {
+                self.fg_buf.push(RectInstance {
                     pos: [x, sy],
                     size: [cell_span, 1.0_f32.max(ch * 0.06)],
                     color: fg_rgba,
                 });
             }
 
-            let Some(first_ch) = cell.text.chars().next() else {
-                i += 1;
-                continue;
+            let first_ch = match cell.text {
+                CellText::Empty => {
+                    i += 1;
+                    continue;
+                }
+                CellText::Char(c) => c,
+                CellText::Cluster(_, _) => match frame.first_char(cell.text) {
+                    Some(c) => c,
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                },
             };
 
             // Procedural box-drawing cells always go through exact single-cell rasterization.
-            if atlas.box_drawing_enabled() && boxdraw::is_box_drawing(first_ch) {
+            if box_drawing && matches!(cell.text, CellText::Char(_)) && boxdraw::is_box_drawing(first_ch) {
                 if let Some(g) = atlas.get_or_rasterize(GlyphKey {
                     ch: first_ch,
                     bold: cell.flags.bold,
                     italic: cell.flags.italic,
                 }) {
-                    glyphs.push(GlyphInstance {
+                    self.glyph_buf.push(GlyphInstance {
                         pos: [x + g.left as f32, y + baseline - g.top as f32],
                         size: [g.width as f32, g.height as f32],
                         uv_pos: [g.x as f32 * inv, g.y as f32 * inv],
@@ -827,17 +949,20 @@ impl Renderer {
                 continue;
             }
 
-            // Group contiguous same-style cells on the same row for OpenType ligatures & shaping.
+            // Group contiguous same-style cells on the same row.
             let run_start = i;
             let run_row = cell.row;
             let run_start_col = cell.col;
             let run_bold = cell.flags.bold;
             let run_italic = cell.flags.italic;
             let mut next_col = cell.col + cell.width_cells as u16;
+            let mut has_cluster = matches!(cell.text, CellText::Cluster(_, _));
+            let mut has_ligature_cand = ligatures && char_may_ligate(first_ch);
+            let mut run_cell_count: usize = 1;
             let mut j = i + 1;
 
-            if atlas.ligatures_enabled() {
-                while j < frame.cells.len() {
+            if ligatures {
+                while j < cells_len {
                     let c2 = &frame.cells[j];
                     if c2.flags.wide_spacer {
                         j += 1;
@@ -848,11 +973,7 @@ impl Renderer {
                     } else {
                         c2.fg
                     };
-                    let c2_box = c2
-                        .text
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| atlas.box_drawing_enabled() && boxdraw::is_box_drawing(ch));
+                    let c2_box = matches!(c2.text, CellText::Char(ch2) if box_drawing && boxdraw::is_box_drawing(ch2));
                     if c2.row == run_row
                         && c2.col == next_col
                         && c2.flags.bold == run_bold
@@ -862,25 +983,16 @@ impl Renderer {
                         && !c2.text.is_empty()
                         && !c2_box
                     {
-                        // Still emit backgrounds/decorations for the grouped cells.
                         let x2 = pad_x + c2.col as f32 * cw;
                         let span2 = cw * c2.width_cells as f32;
                         if c2.selected {
-                            bg_rects.push(RectInstance {
-                                pos: [x2, y],
-                                size: [span2, ch],
-                                color: colors.selection_bg.to_f32_rgba(1.0),
-                            });
+                            push_bg_rect(&mut self.bg_buf, x2, y, span2, ch, colors.selection_bg.to_f32_rgba(1.0));
                         } else if let Some(bg2) = c2.bg {
-                            bg_rects.push(RectInstance {
-                                pos: [x2, y],
-                                size: [span2, ch],
-                                color: bg2.to_f32_rgba(1.0),
-                            });
+                            push_bg_rect(&mut self.bg_buf, x2, y, span2, ch, bg2.to_f32_rgba(1.0));
                         }
                         if c2.flags.underline {
                             let uy = (y + baseline + 2.0).min(y + ch - 1.0);
-                            fg_rects.push(RectInstance {
+                            self.fg_buf.push(RectInstance {
                                 pos: [x2, uy],
                                 size: [span2, 1.0_f32.max(ch * 0.06)],
                                 color: fg_rgba,
@@ -888,12 +1000,22 @@ impl Renderer {
                         }
                         if c2.flags.strikethrough {
                             let sy = y + ch * 0.5;
-                            fg_rects.push(RectInstance {
+                            self.fg_buf.push(RectInstance {
                                 pos: [x2, sy],
                                 size: [span2, 1.0_f32.max(ch * 0.06)],
                                 color: fg_rgba,
                             });
                         }
+                        match c2.text {
+                            CellText::Cluster(_, _) => has_cluster = true,
+                            CellText::Char(ch2) => {
+                                if !has_ligature_cand && char_may_ligate(ch2) {
+                                    has_ligature_cand = true;
+                                }
+                            }
+                            CellText::Empty => {}
+                        }
+                        run_cell_count += 1;
                         next_col += c2.width_cells as u16;
                         j += 1;
                     } else {
@@ -902,29 +1024,59 @@ impl Renderer {
                 }
             }
 
-            let mut texts: Vec<&str> = Vec::with_capacity(j - run_start);
-            let mut widths: Vec<u8> = Vec::with_capacity(j - run_start);
-            for c in &frame.cells[run_start..j] {
-                if !c.flags.wide_spacer {
-                    texts.push(c.text.as_str());
-                    widths.push(c.width_cells);
+            let needs_shaping = has_cluster || (has_ligature_cand && run_cell_count >= 2);
+            if !needs_shaping {
+                // O(1) fast path: zero allocations, flat ASCII array / glyph map lookup.
+                for c in &frame.cells[run_start..j] {
+                    if c.flags.wide_spacer {
+                        continue;
+                    }
+                    if let CellText::Char(ch_single) = c.text
+                        && let Some(g) = atlas.get_or_rasterize(GlyphKey {
+                            ch: ch_single,
+                            bold: run_bold,
+                            italic: run_italic,
+                        })
+                    {
+                        let cx = pad_x + c.col as f32 * cw;
+                        self.glyph_buf.push(GlyphInstance {
+                            pos: [(cx + g.left as f32).round(), (y + baseline - g.top as f32).round()],
+                            size: [g.width as f32, g.height as f32],
+                            uv_pos: [g.x as f32 * inv, g.y as f32 * inv],
+                            uv_size: [g.width as f32 * inv, g.height as f32 * inv],
+                            color: fg_rgba,
+                            is_color: u32::from(g.is_color),
+                            _pad: [0; 3],
+                        });
+                    }
                 }
-            }
-
-            let shaped = atlas.shape_run(&texts, &widths, run_bold, run_italic);
-            let run_x0 = pad_x + run_start_col as f32 * cw;
-            for sg in shaped {
-                let gx = (run_x0 + sg.col_offset * cw + sg.x_offset + sg.glyph.left as f32).round();
-                let gy = (y + baseline + sg.y_offset - sg.glyph.top as f32).round();
-                glyphs.push(GlyphInstance {
-                    pos: [gx, gy],
-                    size: [sg.glyph.width as f32, sg.glyph.height as f32],
-                    uv_pos: [sg.glyph.x as f32 * inv, sg.glyph.y as f32 * inv],
-                    uv_size: [sg.glyph.width as f32 * inv, sg.glyph.height as f32 * inv],
-                    color: fg_rgba,
-                    is_color: u32::from(sg.glyph.is_color),
-                    _pad: [0; 3],
-                });
+            } else {
+                // Complex/ligature run path: hits `atlas.run_cache` in O(1) on repeat frames.
+                run_texts.clear();
+                run_widths.clear();
+                let mut ch_buf = [0u8; 4];
+                for c in &frame.cells[run_start..j] {
+                    if !c.flags.wide_spacer {
+                        run_texts.push(frame.cell_str(c.text, &mut ch_buf).to_string());
+                        run_widths.push(c.width_cells);
+                    }
+                }
+                let refs: Vec<&str> = run_texts.iter().map(String::as_str).collect();
+                let shaped = atlas.shape_run(&refs, &run_widths, run_bold, run_italic);
+                let run_x0 = pad_x + run_start_col as f32 * cw;
+                for sg in shaped {
+                    let gx = (run_x0 + sg.col_offset * cw + sg.x_offset + sg.glyph.left as f32).round();
+                    let gy = (y + baseline + sg.y_offset - sg.glyph.top as f32).round();
+                    self.glyph_buf.push(GlyphInstance {
+                        pos: [gx, gy],
+                        size: [sg.glyph.width as f32, sg.glyph.height as f32],
+                        uv_pos: [sg.glyph.x as f32 * inv, sg.glyph.y as f32 * inv],
+                        uv_size: [sg.glyph.width as f32 * inv, sg.glyph.height as f32 * inv],
+                        color: fg_rgba,
+                        is_color: u32::from(sg.glyph.is_color),
+                        _pad: [0; 3],
+                    });
+                }
             }
 
             i = j;
@@ -940,7 +1092,7 @@ impl Renderer {
             } else {
                 Rgb::new(0xe0, 0xaf, 0x68).to_f32_rgba(0.32)
             };
-            bg_rects.push(RectInstance {
+            self.bg_buf.push(RectInstance {
                 pos: [hx, hy],
                 size: [hw, ch],
                 color: col,
@@ -962,7 +1114,7 @@ impl Renderer {
             let cur_color = colors.cursor.to_f32_rgba(0.85);
             match (cur.shape, cur.hollow) {
                 (CursorShape::Block, false) => {
-                    fg_rects.push(RectInstance {
+                    self.fg_buf.push(RectInstance {
                         pos: [cx, cy],
                         size: [cw, ch],
                         color: cur_color,
@@ -970,14 +1122,14 @@ impl Renderer {
                 }
                 (CursorShape::Block, true) => {
                     let t = 1.5_f32.max(cw * 0.12);
-                    fg_rects.push(RectInstance { pos: [cx, cy], size: [cw, t], color: cur_color });
-                    fg_rects.push(RectInstance { pos: [cx, cy + ch - t], size: [cw, t], color: cur_color });
-                    fg_rects.push(RectInstance { pos: [cx, cy], size: [t, ch], color: cur_color });
-                    fg_rects.push(RectInstance { pos: [cx + cw - t, cy], size: [t, ch], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [cx, cy], size: [cw, t], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [cx, cy + ch - t], size: [cw, t], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [cx, cy], size: [t, ch], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [cx + cw - t, cy], size: [t, ch], color: cur_color });
                 }
                 (CursorShape::Bar, _) => {
                     let t = 2.0_f32.max(cw * 0.15);
-                    fg_rects.push(RectInstance {
+                    self.fg_buf.push(RectInstance {
                         pos: [cx, cy],
                         size: [t, ch],
                         color: cur_color,
@@ -985,7 +1137,7 @@ impl Renderer {
                 }
                 (CursorShape::Underline, _) => {
                     let t = 2.0_f32.max(ch * 0.1);
-                    fg_rects.push(RectInstance {
+                    self.fg_buf.push(RectInstance {
                         pos: [cx, cy + ch - t],
                         size: [cw, t],
                         color: cur_color,
@@ -1002,7 +1154,7 @@ impl Renderer {
                 ProgressKind::Remove => {}
                 ProgressKind::Set => {
                     let frac = (prog.percent.unwrap_or(0).min(100) as f32) / 100.0;
-                    overlay_rects.push(RectInstance {
+                    self.ov_rect_buf.push(RectInstance {
                         pos: [0.0, 0.0],
                         size: [win_w * frac, bar_h],
                         color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.95),
@@ -1010,7 +1162,7 @@ impl Renderer {
                 }
                 ProgressKind::Error => {
                     let frac = (prog.percent.unwrap_or(100).min(100) as f32) / 100.0;
-                    overlay_rects.push(RectInstance {
+                    self.ov_rect_buf.push(RectInstance {
                         pos: [0.0, 0.0],
                         size: [win_w * frac, bar_h],
                         color: Rgb::new(0xf7, 0x76, 0x8e).to_f32_rgba(0.95),
@@ -1018,7 +1170,7 @@ impl Renderer {
                 }
                 ProgressKind::Pause => {
                     let frac = (prog.percent.unwrap_or(100).min(100) as f32) / 100.0;
-                    overlay_rects.push(RectInstance {
+                    self.ov_rect_buf.push(RectInstance {
                         pos: [0.0, 0.0],
                         size: [win_w * frac, bar_h],
                         color: Rgb::new(0xe0, 0xaf, 0x68).to_f32_rgba(0.95),
@@ -1028,7 +1180,7 @@ impl Renderer {
                     let span = win_w * 0.25;
                     let phase = (overlays.time_secs * 0.65).fract();
                     let px = phase * (win_w + span) - span;
-                    overlay_rects.push(RectInstance {
+                    self.ov_rect_buf.push(RectInstance {
                         pos: [px.max(0.0), 0.0],
                         size: [span, bar_h],
                         color: Rgb::new(0x7d, 0xcf, 0xff).to_f32_rgba(0.95),
@@ -1042,16 +1194,14 @@ impl Renderer {
             let hx = pad_x + hint.start_col as f32 * cw;
             let hy = pad_y + hint.row as f32 * ch;
             let span_w = (hint.end_col.saturating_sub(hint.start_col) + 1) as f32 * cw;
-            // Subtle underline across the full target token.
-            overlay_rects.push(RectInstance {
+            self.ov_rect_buf.push(RectInstance {
                 pos: [hx, hy + ch - 2.0],
                 size: [span_w, 2.0],
                 color: Rgb::new(0xe0, 0xaf, 0x68).to_f32_rgba(0.85),
             });
 
-            // High-contrast badge on the start cell(s).
             let badge_w = (hint.label.len() as f32 * cw + 4.0).max(cw + 2.0);
-            overlay_rects.push(RectInstance {
+            self.ov_rect_buf.push(RectInstance {
                 pos: [hx - 2.0, hy],
                 size: [badge_w, ch],
                 color: Rgb::new(0xe0, 0xaf, 0x68).to_f32_rgba(0.98),
@@ -1068,7 +1218,7 @@ impl Renderer {
                     } else {
                         Rgb::new(0x15, 0x16, 0x1e).to_f32_rgba(1.0)
                     };
-                    overlay_glyphs.push(GlyphInstance {
+                    self.ov_glyph_buf.push(GlyphInstance {
                         pos: [hx + ci as f32 * cw + g.left as f32, hy + baseline - g.top as f32],
                         size: [g.width as f32, g.height as f32],
                         uv_pos: [g.x as f32 * inv, g.y as f32 * inv],
@@ -1093,13 +1243,12 @@ impl Renderer {
                 let pill_w = text_w + pill_pad_x * 2.0;
                 let pill_x = (win_w - pad_x.max(8.0) - pill_w).max(4.0);
 
-                // Subtle 1px accent border + dark translucent pill body.
-                overlay_rects.push(RectInstance {
+                self.ov_rect_buf.push(RectInstance {
                     pos: [pill_x - 1.0, pill_y - 1.0],
                     size: [pill_w + 2.0, pill_h + 2.0],
                     color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.65),
                 });
-                overlay_rects.push(RectInstance {
+                self.ov_rect_buf.push(RectInstance {
                     pos: [pill_x, pill_y],
                     size: [pill_w, pill_h],
                     color: Rgb::new(0x1f, 0x23, 0x35).to_f32_rgba(0.94),
@@ -1114,7 +1263,7 @@ impl Renderer {
                         bold: false,
                         italic: false,
                     }) {
-                        overlay_glyphs.push(GlyphInstance {
+                        self.ov_glyph_buf.push(GlyphInstance {
                             pos: [
                                 text_x0 + ci as f32 * cw + g.left as f32,
                                 text_y + baseline - g.top as f32,
@@ -1132,28 +1281,34 @@ impl Renderer {
             }
         }
 
-        // Flush glyph atlas clear & newly rasterized uploads.
+        // Flush glyph atlas clear (in 128-row strips to avoid 16 MiB temp spike) & new glyph uploads.
         if atlas.take_atlas_cleared() {
-            let zeros = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &zeros,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(ATLAS_SIZE * 4),
-                    rows_per_image: Some(ATLAS_SIZE),
-                },
-                wgpu::Extent3d {
-                    width: ATLAS_SIZE,
-                    height: ATLAS_SIZE,
-                    depth_or_array_layers: 1,
-                },
-            );
+            const STRIP_H: u32 = 128;
+            let zeros = vec![0u8; (ATLAS_SIZE * STRIP_H * 4) as usize];
+            let mut y_off = 0;
+            while y_off < ATLAS_SIZE {
+                let h = STRIP_H.min(ATLAS_SIZE - y_off);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: y_off, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &zeros[..(ATLAS_SIZE * h * 4) as usize],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(ATLAS_SIZE * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: ATLAS_SIZE,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                y_off += h;
+            }
         }
         for up in atlas.drain_uploads() {
             self.queue.write_texture(
@@ -1181,65 +1336,57 @@ impl Renderer {
             );
         }
 
-        let img_draws = |layer: KittyLayer| -> Vec<(u32, wgpu::Buffer)> {
-            frame
+        // Pack all Kitty image placements into a single persistent GPU buffer.
+        self.img_buf.clear();
+        self.img_draw_ids.clear();
+        let mut pack_layer = |layer: KittyLayer| -> std::ops::Range<usize> {
+            let start = self.img_draw_ids.len();
+            for p in frame
                 .images
                 .iter()
                 .filter(|p| p.layer == layer && p.pixel_width > 0 && p.pixel_height > 0)
-                .filter_map(|p| {
-                    let gpu = self.gpu_images.get(&p.image_id)?;
-                    let iw = gpu.width.max(1) as f32;
-                    let ih = gpu.height.max(1) as f32;
-                    let sw = if p.source_width > 0 { p.source_width as f32 } else { iw };
-                    let sh = if p.source_height > 0 { p.source_height as f32 } else { ih };
-                    let inst = ImageInstance {
-                        pos: [
-                            pad_x + p.viewport_col as f32 * cw + p.cell_offset_x as f32,
-                            pad_y + p.viewport_row as f32 * ch + p.cell_offset_y as f32,
-                        ],
-                        size: [p.pixel_width as f32, p.pixel_height as f32],
-                        uv_pos: [p.source_x as f32 / iw, p.source_y as f32 / ih],
-                        uv_size: [sw / iw, sh / ih],
-                    };
-                    let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("kitty-img-inst"),
-                        contents: bytemuck::bytes_of(&inst),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                    Some((p.image_id, buf))
-                })
-                .collect()
+            {
+                let Some(gpu) = self.gpu_images.get(&p.image_id) else {
+                    continue;
+                };
+                let iw = gpu.width.max(1) as f32;
+                let ih = gpu.height.max(1) as f32;
+                let sw = if p.source_width > 0 { p.source_width as f32 } else { iw };
+                let sh = if p.source_height > 0 { p.source_height as f32 } else { ih };
+                let idx = self.img_buf.len();
+                self.img_buf.push(ImageInstance {
+                    pos: [
+                        pad_x + p.viewport_col as f32 * cw + p.cell_offset_x as f32,
+                        pad_y + p.viewport_row as f32 * ch + p.cell_offset_y as f32,
+                    ],
+                    size: [p.pixel_width as f32, p.pixel_height as f32],
+                    uv_pos: [p.source_x as f32 / iw, p.source_y as f32 / ih],
+                    uv_size: [sw / iw, sh / ih],
+                });
+                self.img_draw_ids.push((p.image_id, idx));
+            }
+            start..self.img_draw_ids.len()
         };
+        let below_bg_range = pack_layer(KittyLayer::BelowBg);
+        let below_text_range = pack_layer(KittyLayer::BelowText);
+        let above_text_range = pack_layer(KittyLayer::AboveText);
 
-        let below_bg_imgs = img_draws(KittyLayer::BelowBg);
-        let below_text_imgs = img_draws(KittyLayer::BelowText);
-        let above_text_imgs = img_draws(KittyLayer::AboveText);
-
-        let make_vbuf = |label: &str, bytes: &[u8]| -> Option<wgpu::Buffer> {
-            (!bytes.is_empty()).then(|| {
-                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytes,
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-            })
-        };
-
-        let bg_buf = make_vbuf("bg-rects", bytemuck::cast_slice(&bg_rects));
-        let fg_buf = make_vbuf("fg-rects", bytemuck::cast_slice(&fg_rects));
-        let glyph_buf = make_vbuf("glyphs", bytemuck::cast_slice(&glyphs));
-        let ov_rect_buf = make_vbuf("ov-rects", bytemuck::cast_slice(&overlay_rects));
-        let ov_glyph_buf = make_vbuf("ov-glyphs", bytemuck::cast_slice(&overlay_glyphs));
+        self.bg_buf.upload(&self.device, &self.queue);
+        self.fg_buf.upload(&self.device, &self.queue);
+        self.glyph_buf.upload(&self.device, &self.queue);
+        self.ov_rect_buf.upload(&self.device, &self.queue);
+        self.ov_glyph_buf.upload(&self.device, &self.queue);
+        self.img_buf.upload(&self.device, &self.queue);
 
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.surface_config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err("surface validation error".to_string());
@@ -1314,47 +1461,47 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            self.draw_image_list(&mut pass, &below_bg_imgs);
+            self.draw_image_range(&mut pass, below_bg_range);
 
-            if let Some(ref buf) = bg_buf {
+            if let Some((slice, count)) = self.bg_buf.slice() {
                 pass.set_pipeline(&self.rect_pipeline);
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..bg_rects.len() as u32);
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..6, 0..count);
             }
 
-            self.draw_image_list(&mut pass, &below_text_imgs);
+            self.draw_image_range(&mut pass, below_text_range);
 
-            if let Some(ref buf) = glyph_buf {
+            if let Some((slice, count)) = self.glyph_buf.slice() {
                 pass.set_pipeline(&self.glyph_pipeline);
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
                 pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..glyphs.len() as u32);
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..6, 0..count);
             }
 
-            if let Some(ref buf) = fg_buf {
+            if let Some((slice, count)) = self.fg_buf.slice() {
                 pass.set_pipeline(&self.rect_pipeline);
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..fg_rects.len() as u32);
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..6, 0..count);
             }
 
-            self.draw_image_list(&mut pass, &above_text_imgs);
+            self.draw_image_range(&mut pass, above_text_range);
 
             // GPU overlays (progress bar, hint badges, transient HUD pills)
-            if let Some(ref buf) = ov_rect_buf {
+            if let Some((slice, count)) = self.ov_rect_buf.slice() {
                 pass.set_pipeline(&self.rect_pipeline);
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..overlay_rects.len() as u32);
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..6, 0..count);
             }
-            if let Some(ref buf) = ov_glyph_buf {
+            if let Some((slice, count)) = self.ov_glyph_buf.slice() {
                 pass.set_pipeline(&self.glyph_pipeline);
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
                 pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..overlay_glyphs.len() as u32);
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..6, 0..count);
             }
         }
 
@@ -1383,25 +1530,29 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        on_before_present();
         self.queue.present(output);
-        Ok(())
+        Ok(true)
     }
 
-    fn draw_image_list<'a>(
+    fn draw_image_range<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
-        items: &'a [(u32, wgpu::Buffer)],
+        range: std::ops::Range<usize>,
     ) {
-        if items.is_empty() {
+        if range.is_empty() {
             return;
         }
+        let Some((img_slice, _)) = self.img_buf.slice() else {
+            return;
+        };
         pass.set_pipeline(&self.image_pipeline);
         pass.set_bind_group(0, &self.screen_bind_group, &[]);
-        for (id, buf) in items {
-            if let Some(gpu) = self.gpu_images.get(id) {
+        pass.set_vertex_buffer(0, img_slice);
+        for &(id, inst_idx) in &self.img_draw_ids[range] {
+            if let Some(gpu) = self.gpu_images.get(&id) {
                 pass.set_bind_group(1, &gpu.bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..1);
+                pass.draw(0..6, inst_idx..inst_idx + 1);
             }
         }
     }

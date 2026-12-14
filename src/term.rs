@@ -277,12 +277,30 @@ pub struct CellFlags {
     pub wide_spacer: bool,
 }
 
+/// Zero-allocation cell text payload:
+/// - `Empty`: blank, invisible, or Kitty placeholder cell
+/// - `Char(char)`: single Unicode scalar (99.9% of cells, zero heap allocation)
+/// - `Cluster(u32, u16)`: `(byte_offset, byte_len)` slice into `FrameData::cluster_buf`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellText {
+    Empty,
+    Char(char),
+    Cluster(u32, u16),
+}
+
+impl CellText {
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
 /// Single renderable cell extracted from `RenderState`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct RenderCell {
     pub col: u16,
     pub row: u16,
-    pub text: String,
+    pub text: CellText,
     pub fg: Rgb,
     pub bg: Option<Rgb>,
     pub flags: CellFlags,
@@ -299,15 +317,50 @@ pub struct RenderCursor {
     pub hollow: bool,
 }
 
-/// Extracted frame snapshot ready for the wgpu renderer.
-#[derive(Debug, Clone)]
+/// Extracted frame snapshot ready for the wgpu renderer (reused across frames).
+#[derive(Debug, Clone, Default)]
 pub struct FrameData {
     pub default_bg: Rgb,
     pub cells: Vec<RenderCell>,
+    pub cluster_buf: String,
     pub cursor: Option<RenderCursor>,
     pub images: Vec<KittyPlacement>,
     pub new_image_pixels: Vec<KittyImagePixels>,
     pub search_highlights: Vec<SearchHighlight>,
+}
+
+impl FrameData {
+    #[inline]
+    pub fn cell_str<'a>(&'a self, text: CellText, ch_buf: &'a mut [u8; 4]) -> &'a str {
+        match text {
+            CellText::Empty => "",
+            CellText::Char(c) => c.encode_utf8(ch_buf),
+            CellText::Cluster(off, len) => {
+                let s = off as usize;
+                let e = s + len as usize;
+                self.cluster_buf.get(s..e).unwrap_or("")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn first_char(&self, text: CellText) -> Option<char> {
+        match text {
+            CellText::Empty => None,
+            CellText::Char(c) => Some(c),
+            CellText::Cluster(off, len) => {
+                let s = off as usize;
+                let e = s + len as usize;
+                self.cluster_buf.get(s..e).and_then(|str_s| str_s.chars().next())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedRow {
+    cells: Vec<RenderCell>,
+    cluster_buf: String,
 }
 
 /// Geometry and event payload for encoding a pointer event into VT mouse sequences.
@@ -345,6 +398,7 @@ pub struct Term {
     selection_anchor: Option<(u16, u32)>,
     uploaded_images: std::collections::HashMap<u32, u64>,
     cached_placements: Vec<KittyPlacement>,
+    cached_rows: Vec<CachedRow>,
     last_image_gen: u64,
     have_image_list: bool,
     dirty_force: bool,
@@ -417,6 +471,7 @@ impl Term {
             selection_anchor: None,
             uploaded_images: std::collections::HashMap::new(),
             cached_placements: Vec::new(),
+            cached_rows: Vec::new(),
             last_image_gen: 0,
             have_image_list: false,
             dirty_force: true,
@@ -494,8 +549,15 @@ impl Term {
     }
 
     pub fn scroll_bottom(&mut self) {
-        let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
-        self.dirty_force = true;
+        if self.scroll_offset_lines() > 0 {
+            let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
+            self.dirty_force = true;
+        }
+    }
+
+    /// Returns `true` while the running application holds DEC mode 2026 (Synchronized Output).
+    pub fn is_sync_output_active(&self) -> bool {
+        self.terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false)
     }
 
     /// Jump to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt.
@@ -839,9 +901,12 @@ impl Term {
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection_anchor = None;
-        let _ = self.terminal.set_selection(None);
-        self.dirty_force = true;
+        let had_selection = self.selection_anchor.take().is_some()
+            || self.terminal.selection().ok().flatten().is_some();
+        if had_selection {
+            let _ = self.terminal.set_selection(None);
+            self.dirty_force = true;
+        }
     }
 
     /// Extract currently selected text as plain UTF-8 (for clipboard copy).
@@ -898,92 +963,179 @@ impl Term {
 
     // -------------------------------------------------------------- rendering
 
-    /// Update `RenderState` from the VT terminal and extract a render frame if dirty.
-    /// Returns `Ok(None)` when nothing changed and `dirty_force` is false.
-    pub fn extract_frame(&mut self, focused: bool) -> Result<Option<FrameData>, VtError> {
+    /// Update `RenderState` from the VT terminal and extract a render frame into `out` if dirty.
+    /// Reuses `out` buffers and only re-extracts dirty rows on `Dirty::Partial`, avoiding per-frame
+    /// heap allocations. Returns `Ok(true)` if `out` was updated, or `Ok(false)` when clean.
+    pub fn extract_frame_into(
+        &mut self,
+        focused: bool,
+        out: &mut FrameData,
+    ) -> Result<bool, VtError> {
         let snapshot = self.render_state.update(&self.terminal)?;
         let dirty = snapshot.dirty()?;
         let img_gen = snapshot.image_placements_generation().unwrap_or(0);
         let images_changed = !self.have_image_list || img_gen != self.last_image_gen;
 
         if !self.dirty_force && matches!(dirty, Dirty::Clean) && !images_changed {
-            return Ok(None);
+            return Ok(false);
         }
 
         let vt_colors = snapshot.colors()?;
         let default_fg = from_vt_rgb(vt_colors.foreground);
         let default_bg = from_vt_rgb(vt_colors.background);
 
-        let mut cells = Vec::with_capacity(self.cols as usize * self.rows as usize);
+        let rows_count = self.rows as usize;
+        let full_rebuild = self.dirty_force
+            || matches!(dirty, Dirty::Full)
+            || self.cached_rows.len() != rows_count;
+        if self.cached_rows.len() != rows_count {
+            self.cached_rows.resize_with(rows_count, CachedRow::default);
+        }
+
         let mut row_it = self.row_iter.update(&snapshot)?;
         let mut y: u16 = 0;
+        let mut single_char = ['\0'; 1];
 
         while let Some(row) = row_it.next() {
-            let sel_range = row.selection().ok().flatten();
-            let mut cell_it = self.cell_iter.update(row)?;
-            let mut x: u16 = 0;
+            let y_idx = y as usize;
+            if y_idx >= self.cached_rows.len() {
+                break;
+            }
+            let row_dirty = full_rebuild || row.dirty().unwrap_or(true);
+            if row_dirty {
+                let row_cache = &mut self.cached_rows[y_idx];
+                row_cache.cells.clear();
+                row_cache.cluster_buf.clear();
 
-            while let Some(cell) = cell_it.next() {
-                let selected = sel_range
-                    .map(|r| x >= r.start_x && x <= r.end_x)
-                    .unwrap_or(false);
-                let style = cell.style()?;
-                let raw_fg = cell.fg_color()?.map(from_vt_rgb).unwrap_or(default_fg);
-                let raw_bg = cell.bg_color()?.map(from_vt_rgb);
+                let sel_range = row.selection().ok().flatten();
+                let mut cell_it = self.cell_iter.update(row)?;
+                let mut x: u16 = 0;
 
-                let (fg, bg) = if style.inverse {
-                    (raw_bg.unwrap_or(default_bg), Some(raw_fg))
-                } else {
-                    (raw_fg, raw_bg)
-                };
+                while let Some(cell) = cell_it.next() {
+                    let selected = sel_range
+                        .map(|r| x >= r.start_x && x <= r.end_x)
+                        .unwrap_or(false);
+                    let glen = cell.graphemes_len().unwrap_or(0);
 
-                let graphemes = cell.graphemes()?;
-                // Kitty virtual image placeholder (U+10EEEE) carries image ID in fg/underline
-                // metadata; never render it as visible text or decoration.
-                let is_kitty_placeholder = graphemes.first() == Some(&'\u{10EEEE}');
-                let text: String = if style.invisible || is_kitty_placeholder || graphemes.is_empty() {
-                    String::new()
-                } else {
-                    graphemes.iter().copied().collect()
-                };
+                    // Fast skip for blank, unstyled, unselected cells (no FFI style/color queries).
+                    if glen == 0 && !selected && !cell.has_styling().unwrap_or(true) {
+                        x = x.saturating_add(1);
+                        continue;
+                    }
 
-                let wide = cell
-                    .raw_cell()
-                    .and_then(|c| c.wide())
-                    .unwrap_or(CellWide::Narrow);
-                let width_cells = if wide == CellWide::Wide { 2 } else { 1 };
-                let wide_spacer = matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead);
+                    let style = cell.style()?;
+                    let raw_fg = cell.fg_color()?.map(from_vt_rgb).unwrap_or(default_fg);
+                    let raw_bg = cell.bg_color()?.map(from_vt_rgb);
 
-                let flags = CellFlags {
-                    bold: style.bold,
-                    italic: style.italic,
-                    faint: style.faint,
-                    underline: !is_kitty_placeholder
-                        && style.underline != libghostty_vt::style::Underline::None,
-                    strikethrough: !is_kitty_placeholder && style.strikethrough,
-                    wide_spacer,
-                };
+                    let (fg, bg) = if style.inverse {
+                        (raw_bg.unwrap_or(default_bg), Some(raw_fg))
+                    } else {
+                        (raw_fg, raw_bg)
+                    };
 
-                if !text.is_empty() || bg.is_some() || selected || flags.underline || flags.strikethrough {
-                    cells.push(RenderCell {
-                        col: x,
-                        row: y,
-                        text,
-                        fg,
-                        bg,
-                        flags,
-                        selected,
-                        width_cells,
-                    });
+                    let mut is_kitty_placeholder = false;
+                    let text = if style.invisible || glen == 0 {
+                        CellText::Empty
+                    } else if glen == 1 {
+                        if cell.graphemes_buf(&mut single_char).is_ok() {
+                            let ch = single_char[0];
+                            if ch == '\u{10EEEE}' {
+                                is_kitty_placeholder = true;
+                                CellText::Empty
+                            } else if ch == ' ' {
+                                CellText::Empty
+                            } else {
+                                CellText::Char(ch)
+                            }
+                        } else {
+                            CellText::Empty
+                        }
+                    } else {
+                        let start = row_cache.cluster_buf.len();
+                        if cell.graphemes_utf8(&mut row_cache.cluster_buf).is_ok() {
+                            let added = &row_cache.cluster_buf[start..];
+                            if added.starts_with('\u{10EEEE}') {
+                                is_kitty_placeholder = true;
+                                row_cache.cluster_buf.truncate(start);
+                                CellText::Empty
+                            } else {
+                                let len = row_cache.cluster_buf.len() - start;
+                                if let (Ok(off), Ok(l)) =
+                                    (u32::try_from(start), u16::try_from(len))
+                                {
+                                    CellText::Cluster(off, l)
+                                } else {
+                                    row_cache.cluster_buf.truncate(start);
+                                    CellText::Empty
+                                }
+                            }
+                        } else {
+                            CellText::Empty
+                        }
+                    };
+
+                    let wide = cell
+                        .raw_cell()
+                        .and_then(|c| c.wide())
+                        .unwrap_or(CellWide::Narrow);
+                    let width_cells = if wide == CellWide::Wide { 2 } else { 1 };
+                    let wide_spacer = matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead);
+
+                    let flags = CellFlags {
+                        bold: style.bold,
+                        italic: style.italic,
+                        faint: style.faint,
+                        underline: !is_kitty_placeholder
+                            && style.underline != libghostty_vt::style::Underline::None,
+                        strikethrough: !is_kitty_placeholder && style.strikethrough,
+                        wide_spacer,
+                    };
+
+                    if !text.is_empty()
+                        || bg.is_some()
+                        || selected
+                        || flags.underline
+                        || flags.strikethrough
+                    {
+                        row_cache.cells.push(RenderCell {
+                            col: x,
+                            row: y,
+                            text,
+                            fg,
+                            bg,
+                            flags,
+                            selected,
+                            width_cells,
+                        });
+                    }
+                    x = x.saturating_add(1);
                 }
-                x = x.saturating_add(1);
             }
             y = y.saturating_add(1);
         }
 
+        // Flatten cached rows into reusable `out` buffers (zero per-cell heap allocations).
+        out.default_bg = default_bg;
+        out.cells.clear();
+        out.cluster_buf.clear();
+        for rc in &self.cached_rows {
+            if rc.cluster_buf.is_empty() {
+                out.cells.extend_from_slice(&rc.cells);
+            } else {
+                let base_off = out.cluster_buf.len() as u32;
+                out.cluster_buf.push_str(&rc.cluster_buf);
+                for &(mut cell) in &rc.cells {
+                    if let CellText::Cluster(off, len) = cell.text {
+                        cell.text = CellText::Cluster(base_off + off, len);
+                    }
+                    out.cells.push(cell);
+                }
+            }
+        }
+
         // Cursor state
         let vt_cursor = snapshot.cursor()?;
-        let cursor = if vt_cursor.visible {
+        out.cursor = if vt_cursor.visible {
             vt_cursor.viewport.map(|vp| {
                 let (shape, hollow) = match vt_cursor.visual_style {
                     CursorStyle::Bar => (CursorShape::Bar, false),
@@ -1004,7 +1156,7 @@ impl Term {
         };
 
         // Kitty graphics placements + newly-changed pixel uploads
-        let mut new_image_pixels = Vec::new();
+        out.new_image_pixels.clear();
         if images_changed {
             self.cached_placements.clear();
             if let Ok(graphics) = self.terminal.kitty_graphics()
@@ -1031,7 +1183,7 @@ impl Term {
                         && let Some(pixels) = extract_rgba_pixels(image_id, &stored)
                     {
                         self.uploaded_images.insert(image_id, generation);
-                        new_image_pixels.push(pixels);
+                        out.new_image_pixels.push(pixels);
                     }
 
                     self.cached_placements.push(KittyPlacement {
@@ -1055,9 +1207,11 @@ impl Term {
             self.last_image_gen = img_gen;
             self.have_image_list = true;
         }
+        out.images.clear();
+        out.images.extend_from_slice(&self.cached_placements);
 
         // Collect active viewport search highlights (if search bar is open).
-        let mut search_highlights = Vec::new();
+        out.search_highlights.clear();
         if let Some(ref mut s) = self.search
             && !self.search_query.is_empty()
         {
@@ -1088,7 +1242,7 @@ impl Term {
                         } else {
                             self.cols.saturating_sub(1)
                         };
-                        search_highlights.push(SearchHighlight {
+                        out.search_highlights.push(SearchHighlight {
                             row: row as u16,
                             start_col: sc,
                             end_col: ec,
@@ -1099,17 +1253,21 @@ impl Term {
             }
         }
 
-        let _ = snapshot.set_dirty(Dirty::Clean);
+        let _ = snapshot.clean();
         self.dirty_force = false;
 
-        Ok(Some(FrameData {
-            default_bg,
-            cells,
-            cursor,
-            images: self.cached_placements.clone(),
-            new_image_pixels,
-            search_highlights,
-        }))
+        Ok(true)
+    }
+
+    /// Convenience wrapper that allocates and returns a `FrameData` snapshot (used by tests).
+    #[cfg(test)]
+    pub fn extract_frame(&mut self, focused: bool) -> Result<Option<FrameData>, VtError> {
+        let mut frame = FrameData::default();
+        if self.extract_frame_into(focused, &mut frame)? {
+            Ok(Some(frame))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -1215,8 +1373,8 @@ mod tests {
         assert!(effects.iter().any(|e| matches!(e, TermEffect::Bell)));
 
         let frame = term.extract_frame(true).unwrap().expect("frame should be dirty");
-        assert!(frame.cells.iter().any(|c| c.text == "H"));
-        assert!(frame.cells.iter().any(|c| c.text == "f" && c.flags.bold));
+        assert!(frame.cells.iter().any(|c| c.text == CellText::Char('H')));
+        assert!(frame.cells.iter().any(|c| c.text == CellText::Char('f') && c.flags.bold));
         assert_eq!(frame.images.len(), 1);
         assert_eq!(frame.images[0].image_id, 7);
         assert_eq!(frame.new_image_pixels.len(), 1);
@@ -1224,6 +1382,18 @@ mod tests {
 
         // Second frame with no changes returns None (dirty tracking works).
         assert!(term.extract_frame(true).unwrap().is_none());
+
+        // No-op clear_selection / scroll_bottom must not force a redundant redraw.
+        term.clear_selection();
+        term.scroll_bottom();
+        assert!(term.extract_frame(true).unwrap().is_none());
+
+        // Synchronized output (DEC mode 2026) toggles cleanly.
+        assert!(!term.is_sync_output_active());
+        term.write_vt(b"\x1b[?2026h");
+        assert!(term.is_sync_output_active());
+        term.write_vt(b"\x1b[?2026l");
+        assert!(!term.is_sync_output_active());
     }
 
     #[test]
@@ -1402,5 +1572,30 @@ mod tests {
         assert_eq!(frame.search_highlights.len(), 2);
         term.search_close();
         assert!(!term.search_active());
+    }
+
+    #[test]
+    fn partial_row_dirty_caching_preserves_clean_rows_and_updates_dirty_row() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(80, 20, 8, 16, &colors, CursorShape::Block, 1024 * 1024)
+            .expect("terminal init");
+        let mut frame = FrameData::default();
+
+        // Populate multiple rows and extract full initial frame.
+        term.write_vt(b"\x1b[1;1HROW0-STATIC\x1b[6;1HROW5-BEFORE\x1b[15;1HROW14-STATIC");
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.text == CellText::Char('R')));
+        assert!(frame.cells.iter().any(|c| c.row == 5 && c.col == 5 && c.text == CellText::Char('B')));
+        assert!(frame.cells.iter().any(|c| c.row == 14 && c.col == 0 && c.text == CellText::Char('R')));
+
+        // Update only row 5 (Partial dirty); row 0 & 14 must stay preserved via cached_rows.
+        term.write_vt(b"\x1b[6;1HROW5-AFTER!");
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.text == CellText::Char('R')));
+        assert!(frame.cells.iter().any(|c| c.row == 5 && c.col == 5 && c.text == CellText::Char('A')));
+        assert!(frame.cells.iter().any(|c| c.row == 14 && c.col == 0 && c.text == CellText::Char('R')));
+
+        // Clean again when no more VT writes occur.
+        assert!(!term.extract_frame_into(true, &mut frame).unwrap());
     }
 }
