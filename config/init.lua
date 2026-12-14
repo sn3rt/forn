@@ -16,6 +16,10 @@ forn.font = {
   thicken = 0.25,     -- subtle stem darkening (0.0 = raw outlines)
   gamma = 1.7,        -- Kitty-style alpha gamma for monochrome text
   box_drawing = true, -- pixel-exact procedural borders, blocks & Powerline
+  ligatures = true,   -- OpenType programming ligatures via swash::shape
+  symbol_map = {
+    -- ["U+E000-U+F8FF"] = "Symbols Nerd Font Mono",
+  },
 }
 
 forn.ipc = {
@@ -74,6 +78,12 @@ forn.keys["ctrl+shift+minus"] = forn.action.font_size(-1.0)
 forn.keys["ctrl+shift+0"] = forn.action.font_reset()
 forn.keys["shift+pageup"] = forn.action.scroll_page_up()
 forn.keys["shift+pagedown"] = forn.action.scroll_page_down()
+forn.keys["ctrl+shift+f"] = forn.action.search()
+forn.keys["ctrl+shift+up"] = forn.action.jump_prev_prompt()
+forn.keys["ctrl+shift+down"] = forn.action.jump_next_prompt()
+forn.keys["ctrl+shift+g"] = forn.action.copy_last_output()
+forn.keys["ctrl+shift+e"] = forn.action.open_scrollback()
+forn.keys["ctrl+shift+h"] = forn.action.hint_mode()
 
 -- Custom Lua keybinding using `forn.live` (the same surface future remote
 -- socket clients will call into):
@@ -91,4 +101,18 @@ end)
 
 forn.on.title(function(_ev)
   -- `_ev.title` carries the updated OSC title
+end)
+
+forn.on.color_scheme(function(_ev)
+  -- `_ev.mode` is "dark" or "light" from the XDG Desktop Portal; call
+  -- `forn.live.set_colors(...)` here to flip themes live.
+end)
+
+forn.on.notify(function(_ev)
+  -- `_ev` has `{ title, body, focused }`. Return `true` to suppress `notify-send`.
+end)
+
+forn.on.drop(function(_ev)
+  -- `_ev.paths` is the list of dropped files. Return `{ send = "..." }` or `true`
+  -- to override default shell-escaped path insertion.
 end)

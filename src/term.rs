@@ -13,10 +13,11 @@ use libghostty_vt::{
     key,
     mode::Mode,
     mouse,
-    point::{Coordinate, Point},
+    point::{Coordinate, Point, Space},
     render::{CellIterator, Dirty, ImageIterator, ImageLayer, ImageProtocol, RenderState, RowIterator},
     report::{ColorScheme, SizeReportSize},
     screen::CellWide,
+    search::{MatchBuffer, Search},
     sys,
     terminal::{CursorStyle, ScrollViewport},
 };
@@ -32,6 +33,38 @@ fn ensure_sys_initialized() {
     });
 }
 
+/// OSC 9;4 progress bar state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressKind {
+    Remove,
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressInfo {
+    pub kind: ProgressKind,
+    pub percent: Option<u8>,
+}
+
+/// Highlight span on a single visible row for scrollback search matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchHighlight {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchSummary {
+    pub query: String,
+    pub selected_index: Option<usize>,
+    pub total_matches: usize,
+}
+
 /// Side effects raised synchronously during `Terminal::vt_write`, queued for the
 /// main Wayland/calloop event loop to process safely.
 #[derive(Debug, Clone)]
@@ -41,6 +74,8 @@ pub enum TermEffect {
     PwdChanged(String),
     Bell,
     ClipboardWrite(String),
+    Progress(ProgressInfo),
+    Notification { title: String, body: String },
 }
 
 /// Output format for `Term::screen_text` (matches `hexe`'s `screen_text` verb).
@@ -148,6 +183,36 @@ impl effect::OnXtversion for EffectCollector {
     }
 }
 
+impl effect::OnProgressReport for EffectCollector {
+    fn on_progress_report(&mut self, _terminal: &Terminal<'_>, report: effect::ProgressReport<'_>) {
+        let kind = match report.state() {
+            Ok(effect::ProgressState::Set) => ProgressKind::Set,
+            Ok(effect::ProgressState::Error) => ProgressKind::Error,
+            Ok(effect::ProgressState::Indeterminate) => ProgressKind::Indeterminate,
+            Ok(effect::ProgressState::Pause) => ProgressKind::Pause,
+            _ => ProgressKind::Remove,
+        };
+        self.queue.borrow_mut().push(TermEffect::Progress(ProgressInfo {
+            kind,
+            percent: report.progress(),
+        }));
+    }
+}
+
+impl effect::OnDesktopNotification for EffectCollector {
+    fn on_desktop_notification(
+        &mut self,
+        _terminal: &Terminal<'_>,
+        notif: effect::DesktopNotification<'_>,
+    ) {
+        let title = String::from_utf8_lossy(notif.title()).into_owned();
+        let body = String::from_utf8_lossy(notif.body()).into_owned();
+        self.queue
+            .borrow_mut()
+            .push(TermEffect::Notification { title, body });
+    }
+}
+
 impl effect::OnClipboardWrite for EffectCollector {
     fn on_clipboard_write<'t>(
         &mut self,
@@ -242,6 +307,7 @@ pub struct FrameData {
     pub cursor: Option<RenderCursor>,
     pub images: Vec<KittyPlacement>,
     pub new_image_pixels: Vec<KittyImagePixels>,
+    pub search_highlights: Vec<SearchHighlight>,
 }
 
 /// Geometry and event payload for encoding a pointer event into VT mouse sequences.
@@ -282,6 +348,11 @@ pub struct Term {
     last_image_gen: u64,
     have_image_list: bool,
     dirty_force: bool,
+    search: Option<Search<'static>>,
+    search_buf: MatchBuffer,
+    search_query: String,
+    search_selected: Option<usize>,
+    search_total: usize,
 }
 
 impl Term {
@@ -324,6 +395,8 @@ impl Term {
             .with_on_color_scheme()?
             .with_on_device_attributes()?
             .with_on_xtversion()?
+            .with_on_progress_report()?
+            .with_on_desktop_notification()?
             .with_on_clipboard_write()?;
 
         let mut term = Self {
@@ -347,6 +420,11 @@ impl Term {
             last_image_gen: 0,
             have_image_list: false,
             dirty_force: true,
+            search: None,
+            search_buf: MatchBuffer::new(),
+            search_query: String::new(),
+            search_selected: None,
+            search_total: 0,
         };
         term.apply_colors(colors)?;
         Ok(term)
@@ -418,6 +496,162 @@ impl Term {
     pub fn scroll_bottom(&mut self) {
         let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
         self.dirty_force = true;
+    }
+
+    /// Jump to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt.
+    pub fn jump_prompt(&mut self, delta: isize) {
+        let _ = self
+            .terminal
+            .scroll_viewport(ScrollViewport::DeltaPrompt(delta));
+        self.dirty_force = true;
+    }
+
+    /// Lines scrolled up from the live bottom (0 when at bottom).
+    pub fn scroll_offset_lines(&self) -> usize {
+        let Ok(sb) = self.terminal.scrollbar() else {
+            return 0;
+        };
+        let bottom_offset = sb.total.saturating_sub(sb.len);
+        bottom_offset.saturating_sub(sb.offset) as usize
+    }
+
+    /// Extract the most recent OSC 133 command output using `Terminal::select_output`.
+    pub fn last_command_output(&self) -> Option<String> {
+        let start_y = self
+            .terminal
+            .cursor_y()
+            .unwrap_or(self.rows.saturating_sub(1)) as u32;
+        for y in (0..=start_y).rev() {
+            let Ok(gr) = self
+                .terminal
+                .grid_ref(Point::Active(Coordinate { x: 0, y }))
+            else {
+                continue;
+            };
+            if let Ok(Some(sel)) = self.terminal.select_output(gr) {
+                let mut formatter = Formatter::new(&self.terminal).ok()?;
+                formatter
+                    .set_format(Format::Plain)
+                    .ok()?
+                    .set_trim(true)
+                    .ok()?
+                    .set_selection(Some(sel))
+                    .ok()?;
+                let bytes = formatter.format_alloc(None).ok()?;
+                let text = String::from_utf8_lossy(&bytes).trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
+    /// Dump the entire scrollback + active screen as plain text (for opening in `$EDITOR`).
+    pub fn full_scrollback_text(&self) -> Result<String, VtError> {
+        let mut formatter = Formatter::new(&self.terminal)?;
+        formatter.set_format(Format::Plain)?.set_trim(true)?;
+        let bytes = formatter.format_alloc(None)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Query OSC 8 hyperlink URI at viewport cell `(col, row)`, if any.
+    pub fn hyperlink_at(&self, col: u16, row: u32) -> Option<String> {
+        let gr = self
+            .terminal
+            .grid_ref(Point::Viewport(Coordinate { x: col, y: row }))
+            .ok()?;
+        let mut buf = [0u8; 2048];
+        let len = gr.hyperlink_uri(&mut buf).ok()?;
+        if len == 0 {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+        }
+    }
+
+    /// Extract plain visible viewport rows (used by keyboard hint mode).
+    pub fn viewport_lines(&self) -> Vec<String> {
+        let Ok(plain) = self.screen_text(ScreenFormat::Plain, 512 * 1024) else {
+            return Vec::new();
+        };
+        plain.lines().map(|l| l.to_string()).collect()
+    }
+
+    // ------------------------------------------------------ scrollback search
+
+    pub fn search_open(&mut self) {
+        if self.search.is_none()
+            && let Ok(s) = Search::new(&self.terminal)
+        {
+            self.search = Some(s);
+        }
+        self.dirty_force = true;
+    }
+
+    pub fn search_close(&mut self) {
+        self.search = None;
+        self.search_query.clear();
+        self.search_selected = None;
+        self.search_total = 0;
+        self.dirty_force = true;
+    }
+
+    pub fn search_active(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn search_set_query(&mut self, query: &str) {
+        self.search_query = query.to_string();
+        if self.search.is_none() {
+            self.search_open();
+        }
+        let Some(ref mut s) = self.search else { return };
+        if query.is_empty() {
+            let _ = s.set_needle(&mut self.terminal, b"");
+            self.search_total = 0;
+            self.search_selected = None;
+        } else if s.set_needle(&mut self.terminal, query.as_bytes()).is_ok() {
+            let _ = s.run(&self.terminal);
+            self.search_total = s.total_matches().unwrap_or(0);
+            self.search_selected = if self.search_total > 0 {
+                s.select_next(&self.terminal)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.index().ok())
+            } else {
+                None
+            };
+        }
+        self.dirty_force = true;
+    }
+
+    pub fn search_next(&mut self) {
+        let Some(ref mut s) = self.search else { return };
+        let _ = s.feed(&self.terminal);
+        self.search_total = s.total_matches().unwrap_or(0);
+        if let Ok(Some(m)) = s.select_next(&self.terminal) {
+            self.search_selected = m.index().ok();
+        }
+        self.dirty_force = true;
+    }
+
+    pub fn search_prev(&mut self) {
+        let Some(ref mut s) = self.search else { return };
+        let _ = s.feed(&self.terminal);
+        self.search_total = s.total_matches().unwrap_or(0);
+        if let Ok(Some(m)) = s.select_prev(&self.terminal) {
+            self.search_selected = m.index().ok();
+        }
+        self.dirty_force = true;
+    }
+
+    pub fn search_summary(&self) -> Option<SearchSummary> {
+        self.search.as_ref().map(|_| SearchSummary {
+            query: self.search_query.clone(),
+            selected_index: self.search_selected,
+            total_matches: self.search_total,
+        })
     }
 
     pub fn drain_effects(&mut self) -> Vec<TermEffect> {
@@ -822,6 +1056,49 @@ impl Term {
             self.have_image_list = true;
         }
 
+        // Collect active viewport search highlights (if search bar is open).
+        let mut search_highlights = Vec::new();
+        if let Some(ref mut s) = self.search
+            && !self.search_query.is_empty()
+        {
+            let _ = s.feed(&self.terminal);
+            self.search_total = s.total_matches().unwrap_or(0);
+            if let Ok(matches) = s.viewport_matches(&self.terminal, &mut self.search_buf) {
+                for (idx, m) in matches.into_iter().enumerate() {
+                    let Ok(Some(start)) = self
+                        .terminal
+                        .point_from_grid_ref(m.start(), Space::Viewport)
+                    else {
+                        continue;
+                    };
+                    let Ok(Some(end)) = self
+                        .terminal
+                        .point_from_grid_ref(m.end(), Space::Viewport)
+                    else {
+                        continue;
+                    };
+                    let selected = self.search_selected == Some(idx);
+                    for row in start.y..=end.y {
+                        if row >= self.rows as u32 {
+                            continue;
+                        }
+                        let sc = if row == start.y { start.x } else { 0 };
+                        let ec = if row == end.y {
+                            end.x
+                        } else {
+                            self.cols.saturating_sub(1)
+                        };
+                        search_highlights.push(SearchHighlight {
+                            row: row as u16,
+                            start_col: sc,
+                            end_col: ec,
+                            selected,
+                        });
+                    }
+                }
+            }
+        }
+
         let _ = snapshot.set_dirty(Dirty::Clean);
         self.dirty_force = false;
 
@@ -831,6 +1108,7 @@ impl Term {
             cursor,
             images: self.cached_placements.clone(),
             new_image_pixels,
+            search_highlights,
         }))
     }
 }
@@ -1076,5 +1354,53 @@ mod tests {
         let plain = term.screen_text(ScreenFormat::Plain, 1_048_576).unwrap();
         assert!(plain.contains("hello world"));
         assert!(!plain.contains("\x1b["));
+    }
+
+    #[test]
+    fn supports_scrollback_search_osc133_osc8_progress_and_notifications() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(80, 10, 8, 16, &colors, CursorShape::Block, 1024 * 1024)
+            .expect("terminal init");
+
+        // OSC 133 semantic prompt + output, OSC 8 hyperlink, OSC 9;4 progress, OSC 777 notification.
+        term.write_vt(b"\x1b]133;A\x07$ \x1b]133;B\x07cargo test\x1b]133;C\x07\r\n");
+        term.write_vt(b"all tests passed needle-one\r\n");
+        term.write_vt(b"\x1b]8;;https://example.com\x07click-here\x1b]8;;\x07 needle-two\r\n");
+        term.write_vt(b"\x1b]133;D;0\x07");
+        term.write_vt(b"\x1b]9;4;1;42\x07");
+        term.write_vt(b"\x1b]777;notify;Build Done;0 errors\x07");
+
+        let effects = term.drain_effects();
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            TermEffect::Progress(ProgressInfo {
+                kind: ProgressKind::Set,
+                percent: Some(42)
+            })
+        )));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            TermEffect::Notification { title, body } if title == "Build Done" && body == "0 errors"
+        )));
+
+        // OSC 133 last command output extraction.
+        let out = term.last_command_output().expect("expected OSC 133 output");
+        assert!(out.contains("needle-one"));
+
+        // OSC 8 hyperlink lookup at row 2, col 2 ("click-here").
+        assert_eq!(
+            term.hyperlink_at(2, 2).as_deref(),
+            Some("https://example.com")
+        );
+
+        // Built-in libghostty-vt scrollback search.
+        term.search_open();
+        term.search_set_query("needle");
+        let summary = term.search_summary().unwrap();
+        assert_eq!(summary.total_matches, 2);
+        let frame = term.extract_frame(true).unwrap().expect("frame dirty");
+        assert_eq!(frame.search_highlights.len(), 2);
+        term.search_close();
+        assert!(!term.search_active());
     }
 }

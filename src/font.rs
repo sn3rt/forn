@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::ShapeContext;
 use swash::zeno::Format;
 use swash::FontRef;
 
 use crate::boxdraw;
-use crate::config::FontConfig;
+use crate::config::{FontConfig, SymbolMapRule};
 
 pub const ATLAS_SIZE: u32 = 1024;
 
@@ -16,6 +17,13 @@ pub struct GlyphKey {
     pub ch: char,
     pub bold: bool,
     pub italic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapedGlyphKey {
+    face_idx: usize,
+    gid: u16,
+    synthetic_bold: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +38,17 @@ pub struct CachedGlyph {
     pub top: i32,
     /// True for color emoji (RGBA), false for alpha-mask text glyphs.
     pub is_color: bool,
+}
+
+/// A shaped glyph positioned relative to the start of a text run.
+#[derive(Debug, Clone, Copy)]
+pub struct ShapedGlyph {
+    pub glyph: CachedGlyph,
+    /// Cell offset from the start of the shaped run (in columns).
+    pub col_offset: f32,
+    /// Extra sub-cell x/y offset from OpenType positioning (combining marks / kerning).
+    pub x_offset: f32,
+    pub y_offset: f32,
 }
 
 /// Pending rectangular RGBA8 upload into the GPU glyph atlas.
@@ -60,23 +79,34 @@ impl LoadedFace {
     }
 }
 
-/// Pure-Rust font loader + glyph rasterizer + dynamic RGBA8 shelf atlas (`fontdb` + `swash`).
+struct CompiledSymbolRule {
+    rule: SymbolMapRule,
+    face_idx: usize,
+}
+
+/// Pure-Rust font loader + OpenType shaper (`swash::shape`) + glyph rasterizer
+/// + dynamic RGBA8 shelf atlas (`fontdb` + `swash`).
 pub struct FontAtlas {
     db: Database,
     scale_ctx: ScaleContext,
-    regular: Option<LoadedFace>,
-    bold: Option<LoadedFace>,
-    italic: Option<LoadedFace>,
-    bold_italic: Option<LoadedFace>,
+    shape_ctx: ShapeContext,
+    faces: Vec<LoadedFace>,
+    regular_idx: Option<usize>,
+    bold_idx: Option<usize>,
+    italic_idx: Option<usize>,
+    bold_italic_idx: Option<usize>,
     has_distinct_bold: bool,
-    fallbacks: Vec<LoadedFace>,
+    fallback_indices: Vec<usize>,
+    symbol_rules: Vec<CompiledSymbolRule>,
     px_size: f32,
     scale_factor: f32,
     thicken: f32,
     gamma: f32,
     box_drawing: bool,
+    ligatures: bool,
     metrics: CellMetrics,
     cache: HashMap<GlyphKey, CachedGlyph>,
+    shaped_cache: HashMap<ShapedGlyphKey, CachedGlyph>,
     pending_uploads: Vec<AtlasUpload>,
     atlas_cleared: bool,
     shelf_x: u32,
@@ -92,23 +122,28 @@ impl FontAtlas {
         let mut atlas = Self {
             db,
             scale_ctx: ScaleContext::new(),
-            regular: None,
-            bold: None,
-            italic: None,
-            bold_italic: None,
+            shape_ctx: ShapeContext::new(),
+            faces: Vec::new(),
+            regular_idx: None,
+            bold_idx: None,
+            italic_idx: None,
+            bold_italic_idx: None,
             has_distinct_bold: false,
-            fallbacks: Vec::new(),
+            fallback_indices: Vec::new(),
+            symbol_rules: Vec::new(),
             px_size: 16.0,
             scale_factor: 1.0,
             thicken: cfg.thicken,
             gamma: cfg.gamma,
             box_drawing: cfg.box_drawing,
+            ligatures: cfg.ligatures,
             metrics: CellMetrics {
                 width: 9,
                 height: 18,
                 baseline: 14,
             },
             cache: HashMap::new(),
+            shaped_cache: HashMap::new(),
             pending_uploads: Vec::new(),
             atlas_cleared: true,
             shelf_x: 1,
@@ -124,34 +159,51 @@ impl FontAtlas {
         self.thicken = cfg.thicken.clamp(0.0, 2.0);
         self.gamma = cfg.gamma.clamp(0.5, 3.0);
         self.box_drawing = cfg.box_drawing;
-        // Convert CSS/point size (96 DPI standard: 1pt = 4/3 px) scaled by Wayland scale factor.
+        self.ligatures = cfg.ligatures;
         self.px_size = (cfg.size * (96.0 / 72.0) * self.scale_factor).clamp(6.0, 192.0);
 
-        self.regular = self.load_face(&cfg.family, Weight::NORMAL, Style::Normal)
-            .or_else(|| self.load_monospace(Weight::NORMAL, Style::Normal));
-        self.bold = self.load_face(&cfg.family, Weight::BOLD, Style::Normal)
-            .or_else(|| self.load_monospace(Weight::BOLD, Style::Normal));
-        self.italic = self.load_face(&cfg.family, Weight::NORMAL, Style::Italic)
-            .or_else(|| self.load_monospace(Weight::NORMAL, Style::Italic));
-        self.bold_italic = self.load_face(&cfg.family, Weight::BOLD, Style::Italic)
-            .or_else(|| self.load_monospace(Weight::BOLD, Style::Italic));
-        self.has_distinct_bold = match (&self.regular, &self.bold) {
-            (Some(r), Some(b)) => r.id != b.id,
+        self.faces.clear();
+        self.fallback_indices.clear();
+        self.symbol_rules.clear();
+
+        self.regular_idx = self
+            .load_face_idx(&cfg.family, Weight::NORMAL, Style::Normal)
+            .or_else(|| self.load_monospace_idx(Weight::NORMAL, Style::Normal));
+        self.bold_idx = self
+            .load_face_idx(&cfg.family, Weight::BOLD, Style::Normal)
+            .or_else(|| self.load_monospace_idx(Weight::BOLD, Style::Normal));
+        self.italic_idx = self
+            .load_face_idx(&cfg.family, Weight::NORMAL, Style::Italic)
+            .or_else(|| self.load_monospace_idx(Weight::NORMAL, Style::Italic));
+        self.bold_italic_idx = self
+            .load_face_idx(&cfg.family, Weight::BOLD, Style::Italic)
+            .or_else(|| self.load_monospace_idx(Weight::BOLD, Style::Italic));
+
+        self.has_distinct_bold = match (self.regular_idx, self.bold_idx) {
+            (Some(r), Some(b)) => self.faces[r].id != self.faces[b].id,
             _ => false,
         };
 
-        self.fallbacks.clear();
-        for fb in &cfg.fallback {
-            if let Some(face) = self.load_face(fb, Weight::NORMAL, Style::Normal) {
-                self.fallbacks.push(face);
+        // Compile per-Unicode-range symbol_map rules first.
+        for rule in &cfg.symbol_map {
+            if let Some(face_idx) = self.load_face_idx(&rule.family, Weight::NORMAL, Style::Normal) {
+                self.symbol_rules.push(CompiledSymbolRule {
+                    rule: rule.clone(),
+                    face_idx,
+                });
             }
         }
-        // Always append generic monospace + sans-serif fallbacks for coverage.
-        if let Some(face) = self.load_monospace(Weight::NORMAL, Style::Normal) {
-            self.fallbacks.push(face);
+
+        for fb in &cfg.fallback {
+            if let Some(idx) = self.load_face_idx(fb, Weight::NORMAL, Style::Normal) {
+                self.fallback_indices.push(idx);
+            }
         }
-        if let Some(face) = self.load_generic(Family::SansSerif, Weight::NORMAL, Style::Normal) {
-            self.fallbacks.push(face);
+        if let Some(idx) = self.load_monospace_idx(Weight::NORMAL, Style::Normal) {
+            self.fallback_indices.push(idx);
+        }
+        if let Some(idx) = self.load_generic_idx(Family::SansSerif, Weight::NORMAL, Style::Normal) {
+            self.fallback_indices.push(idx);
         }
 
         self.metrics = self.compute_metrics(cfg.line_height);
@@ -162,6 +214,14 @@ impl FontAtlas {
         self.metrics
     }
 
+    pub fn ligatures_enabled(&self) -> bool {
+        self.ligatures
+    }
+
+    pub fn box_drawing_enabled(&self) -> bool {
+        self.box_drawing
+    }
+
     pub fn take_atlas_cleared(&mut self) -> bool {
         std::mem::replace(&mut self.atlas_cleared, false)
     }
@@ -170,7 +230,7 @@ impl FontAtlas {
         std::mem::take(&mut self.pending_uploads)
     }
 
-    /// Look up or rasterize a glyph into the atlas.
+    /// Look up or rasterize a single character (including procedural box-drawing & `symbol_map`).
     pub fn get_or_rasterize(&mut self, key: GlyphKey) -> Option<CachedGlyph> {
         if let Some(&cached) = self.cache.get(&key) {
             return Some(cached);
@@ -179,19 +239,249 @@ impl FontAtlas {
             return None;
         }
 
-        let (rgba, width, height, left, top, is_color) = self.rasterize_char(key)?;
+        if self.box_drawing
+            && boxdraw::is_box_drawing(key.ch)
+            && let Some(rgba) = boxdraw::rasterize(key.ch, self.metrics.width, self.metrics.height)
+        {
+            let entry = self.pack_into_atlas(
+                rgba,
+                self.metrics.width,
+                self.metrics.height,
+                0,
+                self.metrics.baseline,
+                false,
+            )?;
+            self.cache.insert(key, entry);
+            return Some(entry);
+        }
+
+        let (face_idx, gid) = self.resolve_face_for_char(key.ch, key.bold, key.italic)?;
+        let synthetic_bold = key.bold && !self.has_distinct_bold;
+        let entry = self.get_or_rasterize_gid(face_idx, gid, synthetic_bold)?;
+        self.cache.insert(key, entry);
+        Some(entry)
+    }
+
+    /// Shape a contiguous same-style run of terminal cells via `swash::shape`,
+    /// unlocking OpenType programming ligatures (`=>`, `!=`, `->`, `::`),
+    /// combining marks, and multi-codepoint ZWJ emoji clusters.
+    pub fn shape_run(
+        &mut self,
+        cell_texts: &[&str],
+        cell_widths: &[u8],
+        bold: bool,
+        italic: bool,
+    ) -> Vec<ShapedGlyph> {
+        if cell_texts.is_empty() {
+            return Vec::new();
+        }
+
+        // Choose face for the run: check symbol_map for first char, else styled primary face.
+        let first_ch = cell_texts
+            .iter()
+            .find_map(|s| s.chars().next())
+            .unwrap_or(' ');
+        let Some(face_idx) = self.resolve_face_idx_for_run(first_ch, bold, italic) else {
+            return Vec::new();
+        };
+
+        // Verify the chosen face supports every base character in the run; if not,
+        // fall back cleanly to per-cell shaping so fallback/emoji faces still render.
+        let all_supported = {
+            let Some(font) = self.faces[face_idx].as_font_ref() else {
+                return Vec::new();
+            };
+            let cmap = font.charmap();
+            cell_texts.iter().all(|s| {
+                s.chars()
+                    .next()
+                    .is_none_or(|c| c == ' ' || c.is_control() || cmap.map(c) != 0)
+            })
+        };
+
+        if !all_supported {
+            return self.shape_cells_individually(cell_texts, cell_widths, bold, italic);
+        }
+
+        // Concatenate cell strings while recording each byte offset -> cell column.
+        let mut full = String::new();
+        let mut byte_to_col: Vec<(usize, u32)> = Vec::with_capacity(cell_texts.len());
+        let mut col: u32 = 0;
+        for (txt, &w) in cell_texts.iter().zip(cell_widths.iter()) {
+            byte_to_col.push((full.len(), col));
+            if txt.is_empty() {
+                full.push(' ');
+            } else {
+                full.push_str(txt);
+            }
+            col += w as u32;
+        }
+
+        let synthetic_bold = bold && !self.has_distinct_bold;
+        let ligatures = self.ligatures;
+        let px_size = self.px_size;
+        let cell_w = self.metrics.width.max(1) as f32;
+
+        // Collect shaped (gid, col_offset, x_off, y_off) before rasterizing to satisfy borrows.
+        let mut raw_glyphs: Vec<(u16, f32, f32, f32)> = Vec::with_capacity(cell_texts.len());
+        {
+            let Some(font) = self.faces[face_idx].as_font_ref() else {
+                return Vec::new();
+            };
+            let mut builder = self.shape_ctx.builder(font).size(px_size);
+            if ligatures {
+                builder = builder.features(&[("calt", 1u16), ("liga", 1u16), ("clig", 1u16)]);
+            } else {
+                builder = builder.features(&[("calt", 0u16), ("liga", 0u16), ("clig", 0u16)]);
+            }
+            let mut shaper = builder.build();
+            shaper.add_str(&full);
+            shaper.shape_with(|cluster| {
+                let byte_pos = cluster.source.start as usize;
+                let start_col = match byte_to_col.binary_search_by_key(&byte_pos, |&(b, _)| b) {
+                    Ok(i) => byte_to_col[i].1,
+                    Err(i) => byte_to_col[i.saturating_sub(1)].1,
+                };
+                let mut pen_x = 0.0_f32;
+                for g in cluster.glyphs {
+                    if g.id != 0 {
+                        raw_glyphs.push((
+                            g.id,
+                            start_col as f32 + pen_x / cell_w,
+                            g.x,
+                            -g.y,
+                        ));
+                    }
+                    pen_x += g.advance;
+                }
+            });
+        }
+
+        let mut out = Vec::with_capacity(raw_glyphs.len());
+        for (gid, col_offset, x_offset, y_offset) in raw_glyphs {
+            if let Some(glyph) = self.get_or_rasterize_gid(face_idx, gid, synthetic_bold) {
+                out.push(ShapedGlyph {
+                    glyph,
+                    col_offset,
+                    x_offset,
+                    y_offset,
+                });
+            }
+        }
+        out
+    }
+
+    fn shape_cells_individually(
+        &mut self,
+        cell_texts: &[&str],
+        cell_widths: &[u8],
+        bold: bool,
+        italic: bool,
+    ) -> Vec<ShapedGlyph> {
+        let mut out = Vec::new();
+        let mut col: u32 = 0;
+        let synthetic_bold = bold && !self.has_distinct_bold;
+        let px_size = self.px_size;
+        let cell_w = self.metrics.width.max(1) as f32;
+
+        for (txt, &w) in cell_texts.iter().zip(cell_widths.iter()) {
+            let Some(first_ch) = txt.chars().next() else {
+                col += w as u32;
+                continue;
+            };
+            if first_ch.is_control() || first_ch == ' ' {
+                col += w as u32;
+                continue;
+            }
+
+            if txt.chars().count() == 1 {
+                if let Some(glyph) = self.get_or_rasterize(GlyphKey {
+                    ch: first_ch,
+                    bold,
+                    italic,
+                }) {
+                    out.push(ShapedGlyph {
+                        glyph,
+                        col_offset: col as f32,
+                        x_offset: 0.0,
+                        y_offset: 0.0,
+                    });
+                }
+            } else if let Some((face_idx, _)) = self.resolve_face_for_char(first_ch, bold, italic) {
+                // Multi-codepoint grapheme cluster (combining mark or ZWJ emoji): shape it with swash.
+                let mut raw: Vec<(u16, f32, f32, f32)> = Vec::new();
+                if let Some(font) = self.faces[face_idx].as_font_ref() {
+                    let mut shaper = self.shape_ctx.builder(font).size(px_size).build();
+                    shaper.add_str(txt);
+                    shaper.shape_with(|cluster| {
+                        let mut pen_x = 0.0_f32;
+                        for g in cluster.glyphs {
+                            if g.id != 0 {
+                                raw.push((g.id, col as f32 + pen_x / cell_w, g.x, -g.y));
+                            }
+                            pen_x += g.advance;
+                        }
+                    });
+                }
+                for (gid, col_offset, x_offset, y_offset) in raw {
+                    if let Some(glyph) = self.get_or_rasterize_gid(face_idx, gid, synthetic_bold) {
+                        out.push(ShapedGlyph {
+                            glyph,
+                            col_offset,
+                            x_offset,
+                            y_offset,
+                        });
+                    }
+                }
+            }
+            col += w as u32;
+        }
+        out
+    }
+
+    fn get_or_rasterize_gid(
+        &mut self,
+        face_idx: usize,
+        gid: u16,
+        synthetic_bold: bool,
+    ) -> Option<CachedGlyph> {
+        let key = ShapedGlyphKey {
+            face_idx,
+            gid,
+            synthetic_bold,
+        };
+        if let Some(&cached) = self.shaped_cache.get(&key) {
+            return Some(cached);
+        }
+
+        let embolden = (self.thicken + if synthetic_bold { 0.5 } else { 0.0 }) * self.scale_factor;
+        let font = self.faces.get(face_idx)?.as_font_ref()?;
+        let (rgba, width, height, left, top, is_color) =
+            render_glyph(&mut self.scale_ctx, font, gid, self.px_size, embolden, self.gamma)?;
+        let entry = self.pack_into_atlas(rgba, width, height, left, top, is_color)?;
+        self.shaped_cache.insert(key, entry);
+        Some(entry)
+    }
+
+    fn pack_into_atlas(
+        &mut self,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        left: i32,
+        top: i32,
+        is_color: bool,
+    ) -> Option<CachedGlyph> {
         if width == 0 || height == 0 || width >= ATLAS_SIZE || height >= ATLAS_SIZE {
             return None;
         }
 
-        // Shelf pack with 1px padding to prevent texture bleeding.
         if self.shelf_x + width + 1 >= ATLAS_SIZE {
             self.shelf_x = 1;
             self.shelf_y += self.shelf_h + 1;
             self.shelf_h = 0;
         }
         if self.shelf_y + height + 1 >= ATLAS_SIZE {
-            // Atlas full: reset and re-pack cleanly.
             self.reset_atlas();
         }
 
@@ -208,7 +498,7 @@ impl FontAtlas {
             rgba,
         });
 
-        let entry = CachedGlyph {
+        Some(CachedGlyph {
             x,
             y,
             width,
@@ -216,13 +506,12 @@ impl FontAtlas {
             left,
             top,
             is_color,
-        };
-        self.cache.insert(key, entry);
-        Some(entry)
+        })
     }
 
     fn reset_atlas(&mut self) {
         self.cache.clear();
+        self.shaped_cache.clear();
         self.pending_uploads.clear();
         self.shelf_x = 1;
         self.shelf_y = 1;
@@ -230,20 +519,67 @@ impl FontAtlas {
         self.atlas_cleared = true;
     }
 
-    fn load_face(&self, family: &str, weight: Weight, style: Style) -> Option<LoadedFace> {
+    fn primary_idx(&self, bold: bool, italic: bool) -> Option<usize> {
+        match (bold, italic) {
+            (true, true) => self.bold_italic_idx.or(self.bold_idx).or(self.regular_idx),
+            (true, false) => self.bold_idx.or(self.regular_idx),
+            (false, true) => self.italic_idx.or(self.regular_idx),
+            (false, false) => self.regular_idx,
+        }
+    }
+
+    fn resolve_face_idx_for_run(&self, ch: char, bold: bool, italic: bool) -> Option<usize> {
+        for sr in &self.symbol_rules {
+            if sr.rule.contains(ch) {
+                return Some(sr.face_idx);
+            }
+        }
+        self.primary_idx(bold, italic)
+    }
+
+    fn resolve_face_for_char(&self, ch: char, bold: bool, italic: bool) -> Option<(usize, u16)> {
+        // 1. User `symbol_map` Unicode-range overrides take highest priority.
+        for sr in &self.symbol_rules {
+            if sr.rule.contains(ch)
+                && let Some(font) = self.faces[sr.face_idx].as_font_ref()
+            {
+                let gid = font.charmap().map(ch);
+                if gid != 0 {
+                    return Some((sr.face_idx, gid));
+                }
+            }
+        }
+
+        // 2. Primary styled face, then regular, then fallback chain.
+        let primary = self.primary_idx(bold, italic);
+        for idx in primary
+            .into_iter()
+            .chain(self.regular_idx)
+            .chain(self.fallback_indices.iter().copied())
+        {
+            if let Some(font) = self.faces[idx].as_font_ref() {
+                let gid = font.charmap().map(ch);
+                if gid != 0 {
+                    return Some((idx, gid));
+                }
+            }
+        }
+        None
+    }
+
+    fn load_face_idx(&mut self, family: &str, weight: Weight, style: Style) -> Option<usize> {
         let fam = match family.to_ascii_lowercase().as_str() {
             "monospace" => Family::Monospace,
             "sans-serif" | "sans" => Family::SansSerif,
             "serif" => Family::Serif,
             _ => Family::Name(family),
         };
-        self.load_generic(fam, weight, style)
+        self.load_generic_idx(fam, weight, style)
     }
 
-    fn load_monospace(&self, weight: Weight, style: Style) -> Option<LoadedFace> {
-        self.load_generic(Family::Monospace, weight, style)
+    fn load_monospace_idx(&mut self, weight: Weight, style: Style) -> Option<usize> {
+        self.load_generic_idx(Family::Monospace, weight, style)
             .or_else(|| {
-                // If system has no generic monospace alias, grab any monospaced face in fontdb.
                 let id = self
                     .db
                     .faces()
@@ -251,21 +587,29 @@ impl FontAtlas {
                     .or_else(|| self.db.faces().find(|f| f.monospaced))
                     .or_else(|| self.db.faces().next())?
                     .id;
-                self.load_by_id(id)
+                self.push_face_by_id(id)
             })
     }
 
-    fn load_generic(&self, family: Family<'_>, weight: Weight, style: Style) -> Option<LoadedFace> {
+    fn load_generic_idx(
+        &mut self,
+        family: Family<'_>,
+        weight: Weight,
+        style: Style,
+    ) -> Option<usize> {
         let id = self.db.query(&Query {
             families: &[family],
             weight,
             stretch: Stretch::Normal,
             style,
         })?;
-        self.load_by_id(id)
+        self.push_face_by_id(id)
     }
 
-    fn load_by_id(&self, id: fontdb::ID) -> Option<LoadedFace> {
+    fn push_face_by_id(&mut self, id: fontdb::ID) -> Option<usize> {
+        if let Some(pos) = self.faces.iter().position(|f| f.id == id) {
+            return Some(pos);
+        }
         let face_info = self.db.face(id)?;
         let index = face_info.index;
         let data = match &face_info.source {
@@ -273,18 +617,20 @@ impl FontAtlas {
             fontdb::Source::File(path) => Arc::new(std::fs::read(path).ok()?),
             fontdb::Source::SharedFile(_, b) => Arc::new(b.as_ref().as_ref().to_vec()),
         };
-        Some(LoadedFace { id, data, index })
+        let idx = self.faces.len();
+        self.faces.push(LoadedFace { id, data, index });
+        Some(idx)
     }
 
     fn compute_metrics(&self, line_height: f32) -> CellMetrics {
-        let Some(face) = self.regular.as_ref() else {
+        let Some(idx) = self.regular_idx else {
             return CellMetrics {
                 width: (self.px_size * 0.6).round().max(4.0) as u32,
                 height: (self.px_size * line_height).round().max(8.0) as u32,
                 baseline: (self.px_size * 0.85).round() as i32,
             };
         };
-        let Some(font) = face.as_font_ref() else {
+        let Some(font) = self.faces[idx].as_font_ref() else {
             return CellMetrics {
                 width: (self.px_size * 0.6).round().max(4.0) as u32,
                 height: (self.px_size * line_height).round().max(8.0) as u32,
@@ -312,65 +658,6 @@ impl FontAtlas {
             height: cell_h,
             baseline,
         }
-    }
-
-    fn rasterize_char(&mut self, key: GlyphKey) -> Option<(Vec<u8>, u32, u32, i32, i32, bool)> {
-        // Render box-drawing, block elements, and Powerline glyphs procedurally at exact
-        // integer cell bounds so borders connect seamlessly with zero gaps.
-        if self.box_drawing
-            && boxdraw::is_box_drawing(key.ch)
-            && let Some(rgba) = boxdraw::rasterize(key.ch, self.metrics.width, self.metrics.height)
-        {
-            return Some((
-                rgba,
-                self.metrics.width,
-                self.metrics.height,
-                0,
-                self.metrics.baseline,
-                false,
-            ));
-        }
-
-        let primary = match (key.bold, key.italic) {
-            (true, true) => self
-                .bold_italic
-                .as_ref()
-                .or(self.bold.as_ref())
-                .or(self.regular.as_ref()),
-            (true, false) => self.bold.as_ref().or(self.regular.as_ref()),
-            (false, true) => self.italic.as_ref().or(self.regular.as_ref()),
-            (false, false) => self.regular.as_ref(),
-        };
-
-        let synthetic_bold = key.bold && !self.has_distinct_bold;
-        let embolden = (self.thicken + if synthetic_bold { 0.5 } else { 0.0 }) * self.scale_factor;
-
-        // Try primary styled face first, then regular, then fallback chain.
-        let candidates = primary
-            .into_iter()
-            .chain(self.regular.as_ref())
-            .chain(self.fallbacks.iter());
-
-        for face in candidates {
-            let Some(font) = face.as_font_ref() else {
-                continue;
-            };
-            let gid = font.charmap().map(key.ch);
-            if gid == 0 {
-                continue;
-            }
-            if let Some(res) = render_glyph(
-                &mut self.scale_ctx,
-                font,
-                gid,
-                self.px_size,
-                embolden,
-                self.gamma,
-            ) {
-                return Some(res);
-            }
-        }
-        None
     }
 }
 
@@ -441,15 +728,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn computes_metrics_and_rasterizes_ascii() {
+    fn computes_metrics_shapes_runs_and_rasterizes_ascii_and_boxdraw() {
         let cfg = FontConfig::default();
         let mut atlas = FontAtlas::new(&cfg, 1.0);
         let m = atlas.metrics();
         assert!(m.width >= 4 && m.height >= 8);
 
-        // If the host has at least one system font, rasterizing 'A' must produce pixels
-        // and thickening + gamma should increase total ink coverage over raw outlines.
-        if atlas.regular.is_some() {
+        if atlas.regular_idx.is_some() {
             let g = atlas
                 .get_or_rasterize(GlyphKey {
                     ch: 'A',
@@ -486,6 +771,10 @@ mod tests {
                 thickened_sum > raw_sum,
                 "expected thickened/gamma ink ({thickened_sum}) > raw ({raw_sum})"
             );
+
+            // Shape a multi-character run (e.g. `=> !=`) via swash::shape.
+            let shaped = atlas.shape_run(&["=", ">", " ", "!", "="], &[1, 1, 1, 1, 1], false, false);
+            assert!(!shaped.is_empty());
         }
 
         // Procedural box-drawing fills exact cell bounds.
@@ -500,5 +789,14 @@ mod tests {
         assert_eq!(bx.height, m.height);
         assert_eq!(bx.left, 0);
         assert_eq!(bx.top, m.baseline);
+    }
+
+    #[test]
+    fn parses_symbol_map_ranges() {
+        let r = SymbolMapRule::parse_range("U+E000-U+F8FF", "Nerd".into()).unwrap();
+        assert!(r.contains('\u{E0A0}'));
+        assert!(!r.contains('A'));
+        let single = SymbolMapRule::parse_range("U+2192", "Math".into()).unwrap();
+        assert!(single.contains('→'));
     }
 }

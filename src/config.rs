@@ -42,6 +42,51 @@ impl Rgb {
     }
 }
 
+/// Route a Unicode codepoint range (inclusive) to a specific font family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolMapRule {
+    pub start: u32,
+    pub end: u32,
+    pub family: String,
+}
+
+impl SymbolMapRule {
+    pub fn contains(&self, ch: char) -> bool {
+        let cp = ch as u32;
+        cp >= self.start && cp <= self.end
+    }
+
+    /// Parse `"U+E000-U+F8FF"` or `"0xE000-0xF8FF"` or single `"U+2192"`.
+    pub fn parse_range(spec: &str, family: String) -> Result<Self, String> {
+        let parse_cp = |s: &str| -> Result<u32, String> {
+            let trimmed = s.trim();
+            let hex = trimmed
+                .strip_prefix("U+")
+                .or_else(|| trimmed.strip_prefix("u+"))
+                .or_else(|| trimmed.strip_prefix("0x"))
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid Unicode codepoint '{trimmed}'"))
+        };
+        if let Some((a, b)) = spec.split_once('-') {
+            let start = parse_cp(a)?;
+            let end = parse_cp(b)?;
+            if start > end {
+                return Err(format!("invalid symbol_map range '{spec}': start > end"));
+            }
+            Ok(Self { start, end, family })
+        } else {
+            let cp = parse_cp(spec)?;
+            Ok(Self {
+                start: cp,
+                end: cp,
+                family,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FontConfig {
     pub family: String,
@@ -55,6 +100,10 @@ pub struct FontConfig {
     /// Procedurally render Unicode box drawing, block elements, and Powerline glyphs
     /// to exact integer cell bounds for seamless borders.
     pub box_drawing: bool,
+    /// Enable OpenType programming ligatures (`calt`, `liga`, `clig`) via `swash::shape`.
+    pub ligatures: bool,
+    /// Per-Unicode-range font overrides (e.g. Nerd Font icons, CJK, math).
+    pub symbol_map: Vec<SymbolMapRule>,
 }
 
 impl Default for FontConfig {
@@ -71,6 +120,8 @@ impl Default for FontConfig {
             thicken: 0.25,
             gamma: 1.7,
             box_drawing: true,
+            ligatures: true,
+            symbol_map: Vec::new(),
         }
     }
 }
@@ -151,6 +202,50 @@ impl Default for CursorConfig {
     }
 }
 
+/// Optional Wayland `zwlr_layer_shell_v1` configuration (Quake drop-down / overlay mode).
+#[derive(Debug, Clone)]
+pub struct LayerConfig {
+    pub anchor: LayerAnchor,
+    pub width: u32,
+    pub height: u32,
+    pub margin: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerAnchor {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Center,
+}
+
+impl LayerAnchor {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top" => Ok(Self::Top),
+            "bottom" => Ok(Self::Bottom),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "center" | "overlay" => Ok(Self::Center),
+            other => Err(format!(
+                "invalid layer anchor '{other}' (expected top, bottom, left, right, or center)"
+            )),
+        }
+    }
+}
+
+impl Default for LayerConfig {
+    fn default() -> Self {
+        Self {
+            anchor: LayerAnchor::Top,
+            width: 0,
+            height: 420,
+            margin: 8,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
     pub title: String,
@@ -160,6 +255,10 @@ pub struct WindowConfig {
     pub padding_x: u32,
     pub padding_y: u32,
     pub opacity: f32,
+    /// Optional path to a custom WGSL post-process fragment shader.
+    pub shader: Option<PathBuf>,
+    /// When set, attach as a `zwlr_layer_shell_v1` surface instead of `xdg_toplevel`.
+    pub layer: Option<LayerConfig>,
 }
 
 impl Default for WindowConfig {
@@ -172,6 +271,8 @@ impl Default for WindowConfig {
             padding_x: 8,
             padding_y: 8,
             opacity: 1.0,
+            shader: None,
+            layer: None,
         }
     }
 }
@@ -197,6 +298,12 @@ pub enum Action {
     ScrollPageUp,
     ScrollPageDown,
     ScrollBottom,
+    Search,
+    JumpPrevPrompt,
+    JumpNextPrompt,
+    CopyLastOutput,
+    OpenScrollback,
+    HintMode,
     SendText(String),
     LuaCallback(String),
 }
@@ -288,6 +395,12 @@ impl Default for Config {
             ("ctrl+shift+0", Action::FontSizeReset),
             ("shift+pageup", Action::ScrollPageUp),
             ("shift+pagedown", Action::ScrollPageDown),
+            ("ctrl+shift+f", Action::Search),
+            ("ctrl+shift+up", Action::JumpPrevPrompt),
+            ("ctrl+shift+down", Action::JumpNextPrompt),
+            ("ctrl+shift+g", Action::CopyLastOutput),
+            ("ctrl+shift+e", Action::OpenScrollback),
+            ("ctrl+shift+h", Action::HintMode),
         ];
         for (spec, action) in defaults {
             if let Ok(combo) = KeyCombo::parse(spec) {

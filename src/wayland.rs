@@ -1,8 +1,12 @@
 use std::cell::RefCell;
+use std::fs;
 use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use calloop::channel::Event as ChannelEvent;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
@@ -10,27 +14,30 @@ use calloop_wayland_source::WaylandSource;
 use libghostty_vt::{key as vt_key, mouse as vt_mouse};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
-use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
 use smithay_client_toolkit::data_device_manager::data_source::{CopyPasteSource, DataSourceHandler};
 use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
-use smithay_client_toolkit::seat::keyboard::{
-    KeyEvent, Keysym, Modifiers, RepeatInfo,
-};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers, RepeatInfo};
 use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
-use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
-    wl_data_device, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
+    wl_data_device, wl_data_device_manager, wl_data_source, wl_keyboard, wl_output, wl_pointer,
+    wl_seat, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::{
@@ -38,15 +45,45 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
-use crate::config::{Action, Config, KeyCombo, KeyMods};
+use crate::config::{Action, Config, KeyCombo, KeyMods, LayerAnchor};
 use crate::font::FontAtlas;
+use crate::hints::{self, HintKind, HintMode};
 use crate::ipc::IpcServer;
 use crate::lua::{KeyHookResult, LiveCommand, LuaHost};
+use crate::portal;
 use crate::pty::Pty;
-use crate::render::Renderer;
-use crate::term::{MouseInput, Term, TermEffect};
+use crate::render::{FrameOverlays, Renderer};
+use crate::term::{MouseInput, ProgressInfo, ProgressKind, Term, TermEffect};
 
 const DOUBLE_CLICK_MS: u128 = 350;
+const TOAST_DURATION: Duration = Duration::from_millis(1600);
+
+enum ShellSurface {
+    Xdg(Window),
+    Layer(LayerSurface),
+}
+
+impl ShellSurface {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Xdg(w) => w.wl_surface(),
+            Self::Layer(l) => l.wl_surface(),
+        }
+    }
+
+    fn set_title(&self, title: &str) {
+        if let Self::Xdg(w) = self {
+            w.set_title(title);
+        }
+    }
+
+    fn commit(&self) {
+        match self {
+            Self::Xdg(w) => w.commit(),
+            Self::Layer(l) => l.commit(),
+        }
+    }
+}
 
 pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| {
@@ -64,8 +101,6 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     let registry_state = RegistryState::new(&globals);
     let compositor_state = CompositorState::bind(&globals, &qh)
         .map_err(|e| format!("wl_compositor unavailable: {e}"))?;
-    let xdg_shell = XdgShell::bind(&globals, &qh)
-        .map_err(|e| format!("xdg_wm_base unavailable: {e}"))?;
     let seat_state = SeatState::new(&globals, &qh);
     let output_state = OutputState::new(&globals, &qh);
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
@@ -80,23 +115,78 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         .map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
 
-    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title(&config.window.title);
-    window.set_app_id(&config.window.app_id);
-
     let scale_factor = 1.0_f64;
     let atlas = FontAtlas::new(&config.font, scale_factor);
     let metrics = atlas.metrics();
 
-    let logical_w = (config.window.cols as u32 * metrics.width + config.window.padding_x * 2).max(64);
-    let logical_h = (config.window.rows as u32 * metrics.height + config.window.padding_y * 2).max(64);
-    window.set_min_size(Some((metrics.width * 4 + 16, metrics.height * 2 + 16)));
-    window.commit();
+    let mut logical_w =
+        (config.window.cols as u32 * metrics.width + config.window.padding_x * 2).max(64);
+    let mut logical_h =
+        (config.window.rows as u32 * metrics.height + config.window.padding_y * 2).max(64);
 
-    // Create Vulkan wgpu surface bound to the native Wayland surface.
+    let shell_surface = if let Some(ref lc) = config.window.layer {
+        let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| {
+            format!("zwlr_layer_shell_v1 unavailable on this compositor (--layer): {e}")
+        })?;
+        let ls = layer_shell.create_layer_surface(
+            &qh,
+            surface,
+            Layer::Top,
+            Some(config.window.app_id.clone()),
+            None,
+        );
+        let anchor = match lc.anchor {
+            LayerAnchor::Top => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            LayerAnchor::Bottom => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            LayerAnchor::Left => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+            LayerAnchor::Right => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+            LayerAnchor::Center => Anchor::empty(),
+        };
+        ls.set_anchor(anchor);
+        ls.set_margin(lc.margin, lc.margin, lc.margin, lc.margin);
+        ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+        let req_w = if lc.width > 0 {
+            lc.width
+        } else if matches!(lc.anchor, LayerAnchor::Top | LayerAnchor::Bottom) {
+            0
+        } else {
+            logical_w
+        };
+        let req_h = if lc.height > 0 {
+            lc.height
+        } else if matches!(lc.anchor, LayerAnchor::Left | LayerAnchor::Right) {
+            0
+        } else {
+            logical_h
+        };
+        if req_w > 0 {
+            logical_w = req_w;
+        }
+        if req_h > 0 {
+            logical_h = req_h;
+        }
+        ls.set_size(req_w, req_h);
+        ls.commit();
+        ShellSurface::Layer(ls)
+    } else {
+        let xdg_shell = XdgShell::bind(&globals, &qh)
+            .map_err(|e| format!("xdg_wm_base unavailable: {e}"))?;
+        let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
+        window.set_title(&config.window.title);
+        window.set_app_id(&config.window.app_id);
+        window.set_min_size(Some((metrics.width * 4 + 16, metrics.height * 2 + 16)));
+        window.commit();
+        ShellSurface::Xdg(window)
+    };
+
     let wl_display_ptr = conn.backend().display_ptr().cast();
-    let wl_surface_ptr = window.wl_surface().id().as_ptr().cast();
-    let renderer = unsafe { Renderer::new_wayland(wl_display_ptr, wl_surface_ptr, logical_w, logical_h)? };
+    let wl_surface_ptr = shell_surface.wl_surface().id().as_ptr().cast();
+    let mut renderer =
+        unsafe { Renderer::new_wayland(wl_display_ptr, wl_surface_ptr, logical_w, logical_h)? };
+
+    if let Some(ref shader_path) = config.window.shader {
+        apply_shader_file(&mut renderer, shader_path, lua_host.config_dir());
+    }
 
     let term = Rc::new(RefCell::new(
         Term::new(
@@ -111,7 +201,6 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         .map_err(|e| format!("failed to initialize libghostty-vt: {e:?}"))?,
     ));
 
-    // Bind per-window cross-process Unix socket (enabled by default; opt-out via forn.ipc.enabled = false).
     let ipc_server = if config.ipc.enabled {
         match IpcServer::bind_default() {
             Ok(srv) => {
@@ -127,7 +216,6 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         None
     };
 
-    // Wire `forn.live.screen_text` directly to the live `libghostty-vt` terminal.
     let term_for_lua = Rc::clone(&term);
     lua_host.set_screen_reader(Box::new(move |fmt, max_bytes| {
         term_for_lua
@@ -150,12 +238,10 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         EventLoop::try_new().map_err(|e| format!("failed to create calloop: {e}"))?;
     let loop_handle = event_loop.handle();
 
-    // Register Wayland display source.
     WaylandSource::new(conn.clone(), event_queue)
         .insert(loop_handle.clone())
         .map_err(|e| format!("failed to insert WaylandSource: {e}"))?;
 
-    // Register PTY master fd directly in the same single-threaded calloop.
     let pty_fd = pty
         .as_fd()
         .try_clone_to_owned()
@@ -168,7 +254,6 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         })
         .map_err(|e| format!("failed to register PTY source: {e}"))?;
 
-    // Wake the event loop immediately when a sibling (e.g. `buff`) connects to `$FORN_SOCKET`.
     if let Some(ref srv) = ipc_server
         && let Ok(ipc_fd) = srv.as_fd().try_clone_to_owned()
     {
@@ -179,7 +264,6 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         });
     }
 
-    // Register SIGUSR1 for live config reload (`kill -USR1 <pid>`).
     if let Ok(signals) = Signals::new(&[Signal::SIGUSR1]) {
         let _ = loop_handle.insert_source(signals, |ev, _, state: &mut AppState| {
             if ev.signal() == Signal::SIGUSR1 {
@@ -188,7 +272,17 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         });
     }
 
+    // Native XDG Desktop Portal dark/light watcher -> fires `forn.on.color_scheme`.
+    let portal_rx = portal::spawn_color_scheme_watcher();
+    let _ = loop_handle.insert_source(portal_rx, |ev, _, state: &mut AppState| {
+        if let ChannelEvent::Msg(scheme) = ev {
+            state.lua_host.fire_color_scheme(scheme.as_str());
+            state.process_live_commands();
+        }
+    });
+
     term.borrow_mut().mark_dirty();
+    let start_time = Instant::now();
 
     let mut state = AppState {
         registry_state,
@@ -198,7 +292,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         data_device: None,
         copy_source: None,
         clipboard_text: String::new(),
-        window,
+        shell_surface,
         viewport,
         _fractional_scale,
         qh,
@@ -221,6 +315,12 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         right_pressed: false,
         last_click_time: None,
         click_count: 0,
+        start_time,
+        last_bell_time: None,
+        progress: None,
+        hint_mode: HintMode::default(),
+        search_input: String::new(),
+        toast: None,
         config,
         lua_host,
         atlas,
@@ -231,8 +331,13 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     };
 
     while !state.should_exit {
-        let timeout = if state.ipc_server.as_ref().is_some_and(IpcServer::has_active_clients) {
-            Duration::from_millis(2)
+        let needs_fast_tick = state
+            .ipc_server
+            .as_ref()
+            .is_some_and(IpcServer::has_active_clients)
+            || state.needs_animation_tick();
+        let timeout = if needs_fast_tick {
+            Duration::from_millis(8)
         } else {
             Duration::from_millis(16)
         };
@@ -243,6 +348,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         state.poll_ipc();
         state.flush_pty_writes();
         state.process_live_commands();
+        state.maybe_expire_toast();
         state.maybe_render();
 
         if state.pty.try_wait().is_some() {
@@ -253,6 +359,24 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_shader_file(renderer: &mut Renderer, path: &Path, config_dir: &Path) {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        config_dir.join(path)
+    };
+    match fs::read_to_string(&resolved) {
+        Ok(src) => {
+            if let Err(err) = renderer.set_post_shader(Some(&src)) {
+                eprintln!("forn: shader '{}' error: {err}", resolved.display());
+            }
+        }
+        Err(err) => {
+            eprintln!("forn: failed to read shader '{}': {err}", resolved.display());
+        }
+    }
+}
+
 struct AppState {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -261,7 +385,7 @@ struct AppState {
     data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
     copy_source: Option<CopyPasteSource>,
     clipboard_text: String,
-    window: Window,
+    shell_surface: ShellSurface,
     viewport: Option<wp_viewport::WpViewport>,
     _fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     qh: QueueHandle<Self>,
@@ -284,6 +408,12 @@ struct AppState {
     right_pressed: bool,
     last_click_time: Option<Instant>,
     click_count: u8,
+    start_time: Instant,
+    last_bell_time: Option<Instant>,
+    progress: Option<ProgressInfo>,
+    hint_mode: HintMode,
+    search_input: String,
+    toast: Option<(String, Instant)>,
     config: Config,
     lua_host: LuaHost,
     atlas: FontAtlas,
@@ -294,9 +424,48 @@ struct AppState {
 }
 
 impl AppState {
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.term.borrow_mut().mark_dirty();
+    }
+
+    fn maybe_expire_toast(&mut self) {
+        if let Some((_, ts)) = &self.toast
+            && ts.elapsed() >= TOAST_DURATION
+        {
+            self.toast = None;
+            self.term.borrow_mut().mark_dirty();
+        }
+    }
+
+    fn needs_animation_tick(&self) -> bool {
+        if matches!(
+            self.progress,
+            Some(ProgressInfo {
+                kind: ProgressKind::Indeterminate,
+                ..
+            })
+        ) {
+            return true;
+        }
+        if self.renderer.has_post_shader() {
+            if let Some(t) = self.last_bell_time
+                && t.elapsed() < Duration::from_millis(250)
+            {
+                return true;
+            }
+            return true;
+        }
+        false
+    }
+
     fn physical_size(&self) -> (u32, u32) {
-        let w = ((self.logical_w as f64) * self.scale_factor).round().max(1.0) as u32;
-        let h = ((self.logical_h as f64) * self.scale_factor).round().max(1.0) as u32;
+        let w = ((self.logical_w as f64) * self.scale_factor)
+            .round()
+            .max(1.0) as u32;
+        let h = ((self.logical_h as f64) * self.scale_factor)
+            .round()
+            .max(1.0) as u32;
         (w, h)
     }
 
@@ -348,18 +517,39 @@ impl AppState {
             match eff {
                 TermEffect::PtyWrite(data) => self.send_to_pty(&data),
                 TermEffect::TitleChanged(title) => {
-                    self.window.set_title(&title);
-                    self.lua_host.update_live_snapshot(|s| s.title = title.clone());
+                    self.shell_surface.set_title(&title);
+                    self.lua_host
+                        .update_live_snapshot(|s| s.title = title.clone());
                     self.lua_host.fire_title(&title);
                 }
                 TermEffect::PwdChanged(pwd) => {
                     self.lua_host.update_live_snapshot(|s| s.cwd = pwd);
                 }
                 TermEffect::Bell => {
+                    self.last_bell_time = Some(Instant::now());
                     self.lua_host.fire_bell();
+                    if !self.focused {
+                        self.show_toast("Bell");
+                    } else if self.renderer.has_post_shader() {
+                        self.term.borrow_mut().mark_dirty();
+                    }
                 }
                 TermEffect::ClipboardWrite(text) => {
                     self.set_clipboard(text);
+                }
+                TermEffect::Progress(info) => {
+                    self.progress = if info.kind == ProgressKind::Remove {
+                        None
+                    } else {
+                        Some(info)
+                    };
+                    self.term.borrow_mut().mark_dirty();
+                }
+                TermEffect::Notification { title, body } => {
+                    let handled = self.lua_host.fire_notify(&title, &body, self.focused);
+                    if !handled && !self.focused {
+                        portal::send_desktop_notification(&title, &body);
+                    }
                 }
             }
         }
@@ -375,12 +565,14 @@ impl AppState {
                 }
                 LiveCommand::SetOpacity(opacity) => {
                     self.config.window.opacity = opacity;
-                    self.lua_host.update_live_snapshot(|s| s.opacity = opacity);
+                    self.lua_host
+                        .update_live_snapshot(|s| s.opacity = opacity);
                     self.term.borrow_mut().mark_dirty();
                 }
                 LiveCommand::SetFontSize(size) => {
                     self.config.font.size = size;
                     self.reconfigure_font_and_grid();
+                    self.show_toast(format!("{:.1}pt", size));
                 }
                 LiveCommand::SendText(text) => {
                     self.send_to_pty(text.as_bytes());
@@ -405,6 +597,12 @@ impl AppState {
                         .screen_text(fmt, max_bytes)
                         .map_err(|e| format!("screen_text failed: {e:?}"))
                 }));
+                let cfg_dir = new_host.config_dir().to_path_buf();
+                if let Some(ref shader_path) = new_cfg.window.shader {
+                    apply_shader_file(&mut self.renderer, shader_path, &cfg_dir);
+                } else {
+                    let _ = self.renderer.set_post_shader(None);
+                }
                 self.lua_host = new_host;
                 self.config = new_cfg;
                 let mut t = self.term.borrow_mut();
@@ -412,9 +610,11 @@ impl AppState {
                 t.set_default_cursor(self.config.cursor.style);
                 drop(t);
                 self.reconfigure_font_and_grid();
+                self.show_toast("Reloaded config");
             }
             Err(err) => {
                 eprintln!("forn: reload failed (keeping previous config):\n{err}");
+                self.show_toast("Reload failed (see stderr)");
             }
         }
     }
@@ -435,7 +635,7 @@ impl AppState {
             vp.set_destination(self.logical_w as i32, self.logical_h as i32);
         } else {
             let int_scale = self.scale_factor.round().max(1.0) as i32;
-            self.window.wl_surface().set_buffer_scale(int_scale);
+            self.shell_surface.wl_surface().set_buffer_scale(int_scale);
         }
 
         self.renderer.resize(phys_w, phys_h);
@@ -465,31 +665,78 @@ impl AppState {
         }
     }
 
+    fn build_hud_pills(&self) -> Vec<String> {
+        let mut pills = Vec::new();
+        if let Some(summary) = self.term.borrow().search_summary() {
+            let counter = if summary.total_matches == 0 {
+                "0/0".to_string()
+            } else {
+                let cur = summary.selected_index.map(|i| i + 1).unwrap_or(0);
+                format!("{cur}/{}", summary.total_matches)
+            };
+            pills.push(format!("Find: {}  [{counter}]", summary.query));
+        }
+        if self.hint_mode.active {
+            pills.push(format!(
+                "Hints ({}) — type label or Esc",
+                self.hint_mode.visible_hints().len()
+            ));
+        }
+        let scrolled = self.term.borrow().scroll_offset_lines();
+        if scrolled > 0 {
+            pills.push(format!("[-{scrolled} lines]"));
+        }
+        if let Some((ref msg, ts)) = self.toast
+            && ts.elapsed() < TOAST_DURATION
+        {
+            pills.push(msg.clone());
+        }
+        pills
+    }
+
     fn maybe_render(&mut self) {
         if !self.configured || self.frame_pending {
             return;
+        }
+        if self.needs_animation_tick() {
+            self.term.borrow_mut().mark_dirty();
         }
         let Ok(Some(frame)) = self.term.borrow_mut().extract_frame(self.focused) else {
             return;
         };
 
+        let hud_pills = self.build_hud_pills();
+        let visible_hints = self.hint_mode.visible_hints();
+        let time_secs = self.start_time.elapsed().as_secs_f32();
+        let bell_age_secs = self
+            .last_bell_time
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(100.0);
+
         let (pad_x, pad_y) = self.scaled_padding();
-        if let Err(err) = self.renderer.draw(
-            &frame,
-            &mut self.atlas,
-            &self.config.colors,
-            pad_x as f32,
-            pad_y as f32,
-            self.config.window.opacity,
-        ) {
+        let overlays = FrameOverlays {
+            pad_x: pad_x as f32,
+            pad_y: pad_y as f32,
+            opacity: self.config.window.opacity,
+            progress: self.progress,
+            hints: &visible_hints,
+            hint_typed_len: self.hint_mode.typed.len(),
+            hud_pills: &hud_pills,
+            time_secs,
+            bell_age_secs,
+        };
+
+        if let Err(err) = self
+            .renderer
+            .draw(&frame, &mut self.atlas, &self.config.colors, &overlays)
+        {
             eprintln!("forn: render error: {err}");
             return;
         }
 
-        // Request next Wayland frame callback for smooth vsync pacing.
-        let surf = self.window.wl_surface();
+        let surf = self.shell_surface.wl_surface();
         surf.frame(&self.qh, FrameCallbackData(surf.clone()));
-        surf.commit();
+        self.shell_surface.commit();
         self.frame_pending = true;
     }
 
@@ -510,13 +757,12 @@ impl AppState {
         let Some(offer) = dd.data().selection_offer() else {
             return;
         };
-        let mime = offer
-            .with_mime_types(|mimes| {
-                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
-                    .iter()
-                    .find(|m| mimes.iter().any(|avail| avail == *m))
-                    .map(|s| s.to_string())
-            });
+        let mime = offer.with_mime_types(|mimes| {
+            ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+                .iter()
+                .find(|m| mimes.iter().any(|avail| avail == *m))
+                .map(|s| s.to_string())
+        });
         let Some(mime) = mime else { return };
         if let Ok(mut pipe) = offer.receive(mime) {
             let mut text = String::new();
@@ -527,12 +773,33 @@ impl AppState {
         }
     }
 
+    fn open_scrollback_in_editor(&mut self) {
+        let Ok(text) = self.term.borrow().full_scrollback_text() else {
+            return;
+        };
+        let tmp_path = std::env::temp_dir().join(format!("forn-scrollback-{}.txt", std::process::id()));
+        if fs::write(&tmp_path, text).is_err() {
+            return;
+        }
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".to_string());
+        let exe = std::env::current_exe().unwrap_or_else(|_| "forn".into());
+        let _ = Command::new(exe)
+            .arg("-e")
+            .arg(editor)
+            .arg(&tmp_path)
+            .spawn();
+        self.show_toast("Opened scrollback in $EDITOR");
+    }
+
     fn execute_action(&mut self, action: Action) {
         match action {
             Action::Copy => {
                 let selected = self.term.borrow().selected_text();
                 if let Some(text) = selected {
                     self.set_clipboard(text);
+                    self.show_toast("Copied");
                 }
             }
             Action::Paste => {
@@ -547,10 +814,12 @@ impl AppState {
             Action::FontSizeDelta(delta) => {
                 self.config.font.size = (self.config.font.size + delta).clamp(4.0, 96.0);
                 self.reconfigure_font_and_grid();
+                self.show_toast(format!("{:.1}pt", self.config.font.size));
             }
             Action::FontSizeReset => {
                 self.config.font.size = crate::config::FontConfig::default().size;
                 self.reconfigure_font_and_grid();
+                self.show_toast(format!("{:.1}pt", self.config.font.size));
             }
             Action::ScrollLines(n) => {
                 self.term.borrow_mut().scroll_delta(n);
@@ -567,6 +836,40 @@ impl AppState {
             }
             Action::ScrollBottom => {
                 self.term.borrow_mut().scroll_bottom();
+            }
+            Action::Search => {
+                self.hint_mode.cancel();
+                self.search_input.clear();
+                self.term.borrow_mut().search_open();
+            }
+            Action::JumpPrevPrompt => {
+                self.term.borrow_mut().jump_prompt(-1);
+            }
+            Action::JumpNextPrompt => {
+                self.term.borrow_mut().jump_prompt(1);
+            }
+            Action::CopyLastOutput => {
+                let output = self.term.borrow().last_command_output();
+                if let Some(text) = output {
+                    self.set_clipboard(text);
+                    self.show_toast("Copied last output");
+                } else {
+                    self.show_toast("No OSC 133 output found");
+                }
+            }
+            Action::OpenScrollback => {
+                self.open_scrollback_in_editor();
+            }
+            Action::HintMode => {
+                self.term.borrow_mut().search_close();
+                let lines = self.term.borrow().viewport_lines();
+                self.hint_mode.activate(&lines);
+                if self.hint_mode.hints.is_empty() {
+                    self.hint_mode.cancel();
+                    self.show_toast("No hints visible");
+                } else {
+                    self.term.borrow_mut().mark_dirty();
+                }
             }
             Action::SendText(text) => {
                 self.send_to_pty(text.as_bytes());
@@ -592,11 +895,89 @@ impl AppState {
         )
     }
 
+    fn handle_search_key(&mut self, event: &KeyEvent) {
+        match event.keysym {
+            Keysym::Escape => {
+                self.search_input.clear();
+                self.term.borrow_mut().search_close();
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                if self.modifiers.shift {
+                    self.term.borrow_mut().search_prev();
+                } else {
+                    self.term.borrow_mut().search_next();
+                }
+            }
+            Keysym::BackSpace => {
+                self.search_input.pop();
+                self.term.borrow_mut().search_set_query(&self.search_input);
+            }
+            _ => {
+                if let Some(ref text) = event.utf8
+                    && !text.is_empty()
+                    && !text.chars().all(|c| c.is_control())
+                {
+                    self.search_input.push_str(text);
+                    self.term.borrow_mut().search_set_query(&self.search_input);
+                }
+            }
+        }
+    }
+
+    fn handle_hint_key(&mut self, event: &KeyEvent) {
+        match event.keysym {
+            Keysym::Escape => {
+                self.hint_mode.cancel();
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::BackSpace => {
+                self.hint_mode.pop_char();
+                self.term.borrow_mut().mark_dirty();
+            }
+            _ => {
+                if let Some(ch) = event.keysym.key_char()
+                    && ch.is_ascii_alphabetic()
+                {
+                    if let Some(matched) = self.hint_mode.push_char(ch) {
+                        if matched.kind == HintKind::Url && !self.modifiers.shift {
+                            hints::open_url(&matched.text);
+                            self.set_clipboard(matched.text);
+                            self.show_toast("Opened & copied URL");
+                        } else {
+                            let label = match matched.kind {
+                                HintKind::Url => "Copied URL",
+                                HintKind::Path => "Copied path",
+                                HintKind::GitSha => "Copied SHA",
+                            };
+                            self.set_clipboard(matched.text);
+                            self.show_toast(label);
+                        }
+                    } else {
+                        self.term.borrow_mut().mark_dirty();
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_key(&mut self, event: KeyEvent, action: vt_key::Action) {
+        // Modal overlays intercept key presses before normal terminal dispatch.
+        if self.hint_mode.active {
+            if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
+                self.handle_hint_key(&event);
+            }
+            return;
+        }
+        if self.term.borrow().search_active() {
+            if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
+                self.handle_search_key(&event);
+            }
+            return;
+        }
+
         let key_name = keysym_to_name(event.keysym);
 
         if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
-            // 1. Fire `forn.on.key` Lua decision hooks (Rule 5).
             match self
                 .lua_host
                 .fire_key(&key_name, self.modifiers, event.utf8.as_deref())
@@ -609,7 +990,6 @@ impl AppState {
                 KeyHookResult::PassThrough => {}
             }
 
-            // 2. Check keyed user/default bindings (`forn.keys`).
             let combo = KeyCombo {
                 mods: self.modifiers,
                 key: key_name.clone(),
@@ -620,7 +1000,6 @@ impl AppState {
             }
         }
 
-        // 3. Clear selection and scroll viewport back to bottom on normal key input.
         if matches!(action, vt_key::Action::Press)
             && !self.modifiers.shift
             && !is_modifier_keysym(event.keysym)
@@ -630,7 +1009,6 @@ impl AppState {
             t.scroll_bottom();
         }
 
-        // 4. Encode via libghostty-vt KeyEncoder and write to PTY.
         let vt_k = keysym_to_vt_key(event.keysym);
         let unshifted = event.keysym.key_char();
         let encoded = self.term.borrow_mut().encode_key(
@@ -671,19 +1049,19 @@ impl CompositorHandler for AppState {
 
     fn transform_changed(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_transform: wl_output::Transform,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
     ) {
     }
 
     fn frame(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _time: u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: u32,
     ) {
         self.frame_pending = false;
         self.maybe_render();
@@ -691,41 +1069,66 @@ impl CompositorHandler for AppState {
 
     fn surface_enter(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
     ) {
     }
 
     fn surface_leave(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
     ) {
     }
 }
 
 impl WindowHandler for AppState {
-    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _window: &Window) {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         self.should_exit = true;
     }
 
     fn configure(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _window: &Window,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
         configure: WindowConfigure,
-        _serial: u32,
+        _: u32,
     ) {
         if let Some(w) = configure.new_size.0 {
             self.logical_w = w.get();
         }
         if let Some(h) = configure.new_size.1 {
             self.logical_h = h.get();
+        }
+        self.configured = true;
+        self.update_grid_size();
+        self.maybe_render();
+    }
+}
+
+impl LayerShellHandler for AppState {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.should_exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        if configure.new_size.0 > 0 {
+            self.logical_w = configure.new_size.0;
+        }
+        if configure.new_size.1 > 0 {
+            self.logical_h = configure.new_size.1;
         }
         self.configured = true;
         self.update_grid_size();
@@ -786,9 +1189,9 @@ impl SeatHandler for AppState {
 
     fn remove_capability(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _seat: wl_seat::WlSeat,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
         capability: Capability,
     ) {
         if capability == Capability::Keyboard
@@ -913,9 +1316,9 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
 impl PointerHandler for AppState {
     fn pointer_frame(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _pointer: &wl_pointer::WlPointer,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
         let (phys_w, phys_h) = self.physical_size();
@@ -952,6 +1355,27 @@ impl PointerHandler for AppState {
                 }
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
+
+                    // Ctrl+Left-Click: open OSC 8 hyperlink (or URL under cursor).
+                    if button == BTN_LEFT && self.modifiers.ctrl {
+                        let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+                        let url = self.term.borrow().hyperlink_at(col, row).or_else(|| {
+                            let lines = self.term.borrow().viewport_lines();
+                            hints::extract_hints(&lines).into_iter().find_map(|h| {
+                                (h.kind == HintKind::Url
+                                    && h.row as u32 == row
+                                    && col >= h.start_col
+                                    && col <= h.end_col)
+                                    .then_some(h.text)
+                            })
+                        });
+                        if let Some(uri) = url {
+                            hints::open_url(&uri);
+                            self.show_toast("Opened link");
+                            continue;
+                        }
+                    }
+
                     let vt_btn = match button {
                         BTN_LEFT => {
                             self.left_pressed = true;
@@ -1084,20 +1508,117 @@ impl PointerHandler for AppState {
 }
 
 impl DataDeviceHandler for AppState {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice, _: f64, _: f64, _: &wl_surface::WlSurface) {}
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        wl_data_device: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+        if let Some(ref dd) = self.data_device
+            && dd.inner() == wl_data_device
+            && let Some(offer) = dd.data().drag_offer()
+        {
+            offer.accept_mime_type(offer.serial, Some("text/uri-list".to_string()));
+            offer.set_actions(
+                wl_data_device_manager::DndAction::Copy,
+                wl_data_device_manager::DndAction::Copy,
+            );
+        }
+    }
+
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice, _: f64, _: f64) {}
-    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        wl_data_device: &wl_data_device::WlDataDevice,
+    ) {
+        let Some(ref dd) = self.data_device else {
+            return;
+        };
+        if dd.inner() != wl_data_device {
+            return;
+        }
+        let Some(offer) = dd.data().drag_offer() else {
+            return;
+        };
+        let Ok(mut pipe) = offer.receive("text/uri-list".to_string()) else {
+            offer.finish();
+            return;
+        };
+        let mut raw = String::new();
+        let _ = pipe.read_to_string(&mut raw);
+        offer.finish();
+
+        let paths = hints::parse_uri_list(&raw);
+        if paths.is_empty() {
+            return;
+        }
+
+        match self.lua_host.fire_drop(&paths) {
+            KeyHookResult::Consumed => {}
+            KeyHookResult::SendText(text) => self.send_to_pty(text.as_bytes()),
+            KeyHookResult::PassThrough => {
+                let escaped: Vec<String> =
+                    paths.iter().map(|p| hints::shell_escape_path(p)).collect();
+                let payload = format!("{} ", escaped.join(" "));
+                self.send_to_pty(payload.as_bytes());
+                self.show_toast(format!("Dropped {} item(s)", paths.len()));
+            }
+        }
+    }
 }
 
 impl DataOfferHandler for AppState {
-    fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer, _: wl_data_device_manager::DndAction) {}
-    fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer, _: wl_data_device_manager::DndAction) {}
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: wl_data_device_manager::DndAction,
+    ) {
+    }
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: wl_data_device_manager::DndAction,
+    ) {
+    }
 }
 
 impl DataSourceHandler for AppState {
-    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource, _: Option<String>) {}
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: Option<String>,
+    ) {
+    }
     fn send_request(
         &mut self,
         _: &Connection,
@@ -1108,15 +1629,37 @@ impl DataSourceHandler for AppState {
     ) {
         let _ = write_pipe.write_all(self.clipboard_text.as_bytes());
     }
-    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
         self.copy_source = None;
     }
-    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {}
-    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {}
-    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource, _: wl_data_device_manager::DndAction) {}
+    fn dnd_dropped(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+    fn dnd_finished(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+    fn action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: wl_data_device_manager::DndAction,
+    ) {
+    }
 }
-
-use wayland_client::protocol::wl_data_device_manager;
 
 impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for AppState {
     fn event(

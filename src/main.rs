@@ -1,8 +1,10 @@
 mod boxdraw;
 mod config;
 mod font;
+mod hints;
 mod ipc;
 mod lua;
+mod portal;
 mod pty;
 mod render;
 mod term;
@@ -11,6 +13,7 @@ mod wayland;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::config::{LayerAnchor, LayerConfig};
 use crate::lua::{CLIENT_LUA_SRC, LuaHost};
 
 struct CliArgs {
@@ -20,6 +23,8 @@ struct CliArgs {
     title: Option<String>,
     app_id: Option<String>,
     working_directory: Option<PathBuf>,
+    shader: Option<PathBuf>,
+    layer: Option<LayerConfig>,
     command: Vec<String>,
 }
 
@@ -32,6 +37,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         title: None,
         app_id: None,
         working_directory: None,
+        shader: None,
+        layer: None,
         command: Vec::new(),
     };
 
@@ -71,6 +78,20 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .ok_or("--working-directory requires a directory path")?;
                 parsed.working_directory = Some(PathBuf::from(p));
             }
+            "--shader" => {
+                let p = args.next().ok_or("--shader requires a .wgsl file path")?;
+                parsed.shader = Some(PathBuf::from(p));
+            }
+            "--layer" => {
+                parsed.layer = Some(LayerConfig::default());
+            }
+            s if s.starts_with("--layer=") => {
+                let anchor = LayerAnchor::parse(&s["--layer=".len()..])?;
+                parsed.layer = Some(LayerConfig {
+                    anchor,
+                    ..LayerConfig::default()
+                });
+            }
             "-e" | "--command" | "--" => {
                 parsed.command.extend(args);
                 break;
@@ -100,6 +121,8 @@ OPTIONS:
   -t, --title <TITLE>            Override initial window title
       --app-id <ID>              Override Wayland xdg_toplevel app_id
   -d, --working-directory <DIR>  Start shell in DIR
+      --shader <WGSL>            Apply a custom WGSL post-process fragment shader
+      --layer[=ANCHOR]           Run as a Wayland layer-shell overlay (top|bottom|left|right|center)
   -e, --command <CMD...>         Run CMD instead of default shell
   -h, --help                     Show this help
   -V, --version                  Show version",
@@ -146,6 +169,12 @@ fn main() -> ExitCode {
     }
     if let Some(wd) = cli.working_directory {
         config.shell.working_directory = Some(wd);
+    }
+    if let Some(shader) = cli.shader {
+        config.window.shader = Some(shader);
+    }
+    if let Some(layer) = cli.layer {
+        config.window.layer = Some(layer);
     }
     if !cli.command.is_empty() {
         config.shell.program = Some(cli.command[0].clone());

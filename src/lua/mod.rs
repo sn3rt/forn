@@ -13,7 +13,8 @@ use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 use serde_json::Value as JsonValue;
 
 use crate::config::{
-    Action, ColorConfig, Config, CursorShape, KeyCombo, KeyMods, Rgb,
+    Action, ColorConfig, Config, CursorShape, KeyCombo, KeyMods, LayerAnchor, LayerConfig, Rgb,
+    SymbolMapRule,
 };
 use crate::ipc::{MAX_JSON_DEPTH, REMOTE_VERBS, check_json_depth};
 use crate::term::ScreenFormat;
@@ -64,7 +65,7 @@ pub enum LiveCommand {
     Quit,
 }
 
-/// Outcome of firing `forn.on.key` handlers (Rule 5: nil = not mine, table/true = handled).
+/// Outcome of firing `forn.on.key` / `forn.on.drop` decision handlers (Rule 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyHookResult {
     PassThrough,
@@ -329,6 +330,90 @@ impl LuaHost {
         self.fire_side_effect("reload", ev);
     }
 
+    /// Fire `forn.on.color_scheme` side-effect handlers (`ev.mode = "dark" | "light"`).
+    pub fn fire_color_scheme(&self, mode: &str) {
+        let Ok(ev) = self.lua.create_table() else {
+            return;
+        };
+        let _ = ev.set("mode", mode);
+        self.fire_side_effect("color_scheme", ev);
+    }
+
+    /// Fire `forn.on.notify` decision handlers (`ev = { title, body, focused }`).
+    /// Returns `true` if a Lua handler consumed/handled the notification (suppressing default `notify-send`).
+    pub fn fire_notify(&self, title: &str, body: &str, focused: bool) -> bool {
+        let Ok(handlers) = self.event_list("notify") else {
+            return false;
+        };
+        if handlers.raw_len() == 0 {
+            return false;
+        }
+        let Ok(ev) = self.lua.create_table() else {
+            return false;
+        };
+        let _ = ev.set("title", title);
+        let _ = ev.set("body", body);
+        let _ = ev.set("focused", focused);
+
+        for i in 1..=handlers.raw_len() {
+            let Ok(func) = handlers.raw_get::<Function>(i) else {
+                continue;
+            };
+            match func.call::<Value>(ev.clone()) {
+                Ok(Value::Boolean(true)) => return true,
+                Ok(Value::Table(tbl))
+                    if tbl.get::<Option<bool>>("handled").ok().flatten() == Some(true) =>
+                {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("forn: on.notify handler #{i} error:\n{err}"),
+            }
+        }
+        false
+    }
+
+    /// Fire `forn.on.drop` decision handlers (`ev = { paths = { ... } }`).
+    pub fn fire_drop(&self, paths: &[String]) -> KeyHookResult {
+        let Ok(handlers) = self.event_list("drop") else {
+            return KeyHookResult::PassThrough;
+        };
+        if handlers.raw_len() == 0 {
+            return KeyHookResult::PassThrough;
+        }
+        let Ok(ev) = self.lua.create_table() else {
+            return KeyHookResult::PassThrough;
+        };
+        let Ok(tbl_paths) = self.lua.create_table() else {
+            return KeyHookResult::PassThrough;
+        };
+        for (i, p) in paths.iter().enumerate() {
+            let _ = tbl_paths.raw_set(i + 1, p.as_str());
+        }
+        let _ = ev.set("paths", tbl_paths);
+
+        for i in 1..=handlers.raw_len() {
+            let Ok(func) = handlers.raw_get::<Function>(i) else {
+                continue;
+            };
+            match func.call::<Value>(ev.clone()) {
+                Ok(Value::Nil) | Ok(Value::Boolean(false)) => continue,
+                Ok(Value::Boolean(true)) => return KeyHookResult::Consumed,
+                Ok(Value::Table(tbl)) => {
+                    if let Ok(Some(send)) = tbl.get::<Option<String>>("send") {
+                        return KeyHookResult::SendText(send);
+                    }
+                    if tbl.get::<Option<bool>>("handled").ok().flatten() == Some(true) {
+                        return KeyHookResult::Consumed;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("forn: on.drop handler #{i} error:\n{err}"),
+            }
+        }
+        KeyHookResult::PassThrough
+    }
+
     /// Fire `forn.on.key` decision handlers (Rule 5):
     /// - `nil` / `false` => not mine, carry on
     /// - `true` or `{ handled = true }` => consumed
@@ -425,7 +510,16 @@ fn build_forn_module(
     let on = lua.create_table()?;
 
     // Repeatable list-form event registrars: `forn.on.<noun>(fn)`
-    for event in ["title", "bell", "resize", "reload", "key"] {
+    for event in [
+        "title",
+        "bell",
+        "resize",
+        "reload",
+        "key",
+        "drop",
+        "notify",
+        "color_scheme",
+    ] {
         let list = lua.create_table()?;
         handlers.set(event, list.clone())?;
         let registrar = lua.create_function(move |_, func: Function| {
@@ -447,6 +541,12 @@ fn build_forn_module(
         "scroll_page_up",
         "scroll_page_down",
         "scroll_bottom",
+        "search",
+        "jump_prev_prompt",
+        "jump_next_prompt",
+        "copy_last_output",
+        "open_scrollback",
+        "hint_mode",
     ] {
         let kind_owned = kind.to_string();
         action.set(
@@ -924,6 +1024,47 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         if let Some(bd) = font.get::<Option<bool>>("box_drawing").map_err(fmt_err)? {
             cfg.font.box_drawing = bd;
         }
+        if let Some(lig) = font.get::<Option<bool>>("ligatures").map_err(fmt_err)? {
+            cfg.font.ligatures = lig;
+        }
+        if let Some(smap) = font.get::<Option<Table>>("symbol_map").map_err(fmt_err)? {
+            let mut rules = Vec::new();
+            for pair in smap.pairs::<Value, Value>() {
+                let (k, v) = pair.map_err(fmt_err)?;
+                match (k, v) {
+                    // Map form: `["U+E000-U+F8FF"] = "Symbols Nerd Font"`
+                    (Value::String(range), Value::String(family)) => {
+                        let r = range.to_str().map_err(fmt_err)?;
+                        let f = family.to_str().map_err(fmt_err)?.to_string();
+                        rules.push(SymbolMapRule::parse_range(&r, f)?);
+                    }
+                    // Array form: `{ range = "U+E000-U+F8FF", family = "..." }` or `{ from = 0xE000, to = 0xF8FF, family = "..." }`
+                    (_, Value::Table(entry)) => {
+                        let family: String = entry
+                            .get("family")
+                            .map_err(|_| "symbol_map entry requires 'family'".to_string())?;
+                        if let Some(range) = entry.get::<Option<String>>("range").map_err(fmt_err)? {
+                            rules.push(SymbolMapRule::parse_range(&range, family)?);
+                        } else if let (Some(from), Some(to)) = (
+                            entry.get::<Option<u32>>("from").map_err(fmt_err)?,
+                            entry.get::<Option<u32>>("to").map_err(fmt_err)?,
+                        ) {
+                            rules.push(SymbolMapRule {
+                                start: from,
+                                end: to,
+                                family,
+                            });
+                        } else {
+                            return Err(
+                                "symbol_map entry requires 'range' or 'from'/'to'".to_string()
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cfg.font.symbol_map = rules;
+        }
         if let Some(fb) = font.get::<Option<Table>>("fallback").map_err(fmt_err)? {
             let mut list = Vec::new();
             for i in 1..=fb.raw_len() {
@@ -992,6 +1133,25 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         }
         if let Some(op) = win.get::<Option<f32>>("opacity").map_err(fmt_err)? {
             cfg.window.opacity = op.clamp(0.05, 1.0);
+        }
+        if let Some(shader) = win.get::<Option<String>>("shader").map_err(fmt_err)? {
+            cfg.window.shader = Some(expand_tilde(&shader));
+        }
+        if let Some(layer_tbl) = win.get::<Option<Table>>("layer").map_err(fmt_err)? {
+            let mut lc = LayerConfig::default();
+            if let Some(a) = layer_tbl.get::<Option<String>>("anchor").map_err(fmt_err)? {
+                lc.anchor = LayerAnchor::parse(&a)?;
+            }
+            if let Some(w) = layer_tbl.get::<Option<u32>>("width").map_err(fmt_err)? {
+                lc.width = w;
+            }
+            if let Some(h) = layer_tbl.get::<Option<u32>>("height").map_err(fmt_err)? {
+                lc.height = h;
+            }
+            if let Some(m) = layer_tbl.get::<Option<i32>>("margin").map_err(fmt_err)? {
+                lc.margin = m;
+            }
+            cfg.window.layer = Some(lc);
         }
     }
 
@@ -1089,6 +1249,15 @@ fn apply_colors_table(tbl: &Table, out: &mut ColorConfig) -> Result<(), String> 
     Ok(())
 }
 
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
 fn parse_action_table(tbl: &Table) -> Result<Action, String> {
     let kind: String = tbl
         .get::<Option<String>>("__forn_action")
@@ -1111,6 +1280,12 @@ fn parse_action_table(tbl: &Table) -> Result<Action, String> {
         "scroll_page_up" => Ok(Action::ScrollPageUp),
         "scroll_page_down" => Ok(Action::ScrollPageDown),
         "scroll_bottom" => Ok(Action::ScrollBottom),
+        "search" => Ok(Action::Search),
+        "jump_prev_prompt" => Ok(Action::JumpPrevPrompt),
+        "jump_next_prompt" => Ok(Action::JumpNextPrompt),
+        "copy_last_output" => Ok(Action::CopyLastOutput),
+        "open_scrollback" => Ok(Action::OpenScrollback),
+        "hint_mode" => Ok(Action::HintMode),
         "send_text" => {
             let text: String = tbl.get("text").map_err(fmt_err)?;
             Ok(Action::SendText(text))
