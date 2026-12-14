@@ -6,7 +6,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use calloop::channel::Event as ChannelEvent;
+use calloop::channel::{self, Event as ChannelEvent, Sender as ChannelSender};
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
@@ -21,7 +21,8 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers, RepeatInfo};
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler,
+    ThemeSpec, ThemedPointer,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -33,6 +34,7 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
@@ -59,6 +61,11 @@ const DOUBLE_CLICK_MS: u128 = 350;
 const TOAST_DURATION: Duration = Duration::from_millis(1600);
 const SYNC_OUTPUT_MAX_WAIT: Duration = Duration::from_millis(33);
 const PTY_READ_BUDGET_BYTES: usize = 256 * 1024;
+
+enum PipeResult {
+    Clipboard(String),
+    Drop { mime: String, data: String },
+}
 
 enum ShellSurface {
     Xdg(Window),
@@ -96,9 +103,15 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     let registry_state = RegistryState::new(&globals);
     let compositor_state = CompositorState::bind(&globals, &qh)
         .map_err(|e| format!("wl_compositor unavailable: {e}"))?;
+    let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm unavailable: {e}"))?;
     let seat_state = SeatState::new(&globals, &qh);
     let output_state = OutputState::new(&globals, &qh);
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+    // Bind wl_data_device immediately for the initial seat (SCTK's SeatState::new binds
+    // existing seats during startup without firing SeatHandler::new_seat).
+    let data_device = data_device_manager
+        .as_ref()
+        .and_then(|ddm| seat_state.seats().next().map(|seat| ddm.get_data_device(&qh, &seat)));
 
     let fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> =
         globals.bind(&qh, 1..=1, ()).ok();
@@ -278,16 +291,30 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         }
     });
 
+    // Non-blocking clipboard / DnD pipe reader channel so reading offers never blocks
+    // Wayland dispatch (prevents deadlocks on self-paste and external drag sources like `fex`).
+    let (pipe_tx, pipe_rx) = channel::channel::<PipeResult>();
+    let _ = loop_handle.insert_source(pipe_rx, |ev, _, state: &mut AppState| {
+        if let ChannelEvent::Msg(res) = ev {
+            state.on_pipe_result(res);
+        }
+    });
+
     term.borrow_mut().mark_dirty();
     let start_time = Instant::now();
 
     let mut state = AppState {
+        conn,
         registry_state,
+        compositor_state,
+        shm,
         output_state,
         seat_state,
         data_device_manager,
-        data_device: None,
+        data_device,
         copy_source: None,
+        pending_drop: None,
+        pipe_tx,
         clipboard_text: String::new(),
         shell_surface,
         viewport,
@@ -296,6 +323,8 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         loop_handle: loop_handle.clone(),
         keyboard: None,
         pointer: None,
+        pointer_inside: false,
+        current_cursor: None,
         modifiers: KeyMods::default(),
         last_serial: 0,
         focused: true,
@@ -370,12 +399,17 @@ fn apply_shader_file(renderer: &mut Renderer, path: &Path, config_dir: &Path) {
 }
 
 struct AppState {
+    conn: Connection,
     registry_state: RegistryState,
+    compositor_state: CompositorState,
+    shm: Shm,
     output_state: OutputState,
     seat_state: SeatState,
     data_device_manager: Option<DataDeviceManagerState>,
     data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
     copy_source: Option<CopyPasteSource>,
+    pending_drop: Option<DragOffer>,
+    pipe_tx: ChannelSender<PipeResult>,
     clipboard_text: String,
     shell_surface: ShellSurface,
     viewport: Option<wp_viewport::WpViewport>,
@@ -383,7 +417,9 @@ struct AppState {
     qh: QueueHandle<Self>,
     loop_handle: calloop::LoopHandle<'static, Self>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointer: Option<ThemedPointer>,
+    pointer_inside: bool,
+    current_cursor: Option<CursorIcon>,
     modifiers: KeyMods,
     last_serial: u32,
     focused: bool,
@@ -518,6 +554,7 @@ impl AppState {
             }
         }
         self.drain_term_effects();
+        self.update_cursor(false);
     }
 
     fn flush_pty_writes(&mut self) {
@@ -791,6 +828,34 @@ impl AppState {
         }
     }
 
+    fn update_cursor(&mut self, force: bool) {
+        if !self.pointer_inside {
+            return;
+        }
+        let Some(ref ptr) = self.pointer else {
+            return;
+        };
+        let desired = if self.modifiers.ctrl {
+            let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+            if self.term.borrow().hyperlink_at(col, row).is_some() {
+                CursorIcon::Pointer
+            } else if self.term.borrow().mouse_tracking_enabled() && !self.modifiers.shift {
+                CursorIcon::Default
+            } else {
+                CursorIcon::Text
+            }
+        } else if self.term.borrow().mouse_tracking_enabled() && !self.modifiers.shift {
+            CursorIcon::Default
+        } else {
+            CursorIcon::Text
+        };
+        if (force || self.current_cursor != Some(desired))
+            && ptr.set_cursor(&self.conn, desired).is_ok()
+        {
+            self.current_cursor = Some(desired);
+        }
+    }
+
     fn set_clipboard(&mut self, text: String) {
         self.clipboard_text = text;
         if let (Some(ddm), Some(dd)) = (&self.data_device_manager, &self.data_device) {
@@ -816,10 +881,60 @@ impl AppState {
         });
         let Some(mime) = mime else { return };
         if let Ok(mut pipe) = offer.receive(mime) {
-            let mut text = String::new();
-            if pipe.read_to_string(&mut text).is_ok() && !text.is_empty() {
-                let encoded = self.term.borrow().encode_paste(&text);
-                self.send_to_pty(&encoded);
+            // Flush wl_data_offer.receive to the compositor before reading on a helper thread
+            // so the clipboard owner receives `send` and self-paste never deadlocks.
+            let _ = self.conn.flush();
+            let tx = self.pipe_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("forn-paste".into())
+                .spawn(move || {
+                    let mut text = String::new();
+                    if pipe.read_to_string(&mut text).is_ok() && !text.is_empty() {
+                        let _ = tx.send(PipeResult::Clipboard(text));
+                    }
+                });
+        }
+    }
+
+    fn on_pipe_result(&mut self, res: PipeResult) {
+        match res {
+            PipeResult::Clipboard(text) => {
+                if !text.is_empty() {
+                    let encoded = self.term.borrow().encode_paste(&text);
+                    self.send_to_pty(&encoded);
+                }
+            }
+            PipeResult::Drop { mime, data } => {
+                if let Some(offer) = self.pending_drop.take() {
+                    offer.finish();
+                    let _ = self.conn.flush();
+                }
+                if data.is_empty() {
+                    return;
+                }
+                if mime == "text/uri-list" {
+                    let paths = hints::parse_uri_list(&data);
+                    if paths.is_empty() {
+                        return;
+                    }
+                    match self.lua_host.fire_drop(&paths) {
+                        KeyHookResult::Consumed => {}
+                        KeyHookResult::SendText(text) => self.send_to_pty(text.as_bytes()),
+                        KeyHookResult::PassThrough => {
+                            let escaped: Vec<String> =
+                                paths.iter().map(|p| hints::shell_escape_path(p)).collect();
+                            let payload = format!("{} ", escaped.join(" "));
+                            // Wrap in bracketed paste when mode 2004 is enabled (matches Kitty,
+                            // letting TUIs like `fex` distinguish drops from typed keystrokes).
+                            let encoded = self.term.borrow().encode_paste(&payload);
+                            self.send_to_pty(&encoded);
+                            self.show_toast(format!("Dropped {} item(s)", paths.len()));
+                        }
+                    }
+                } else {
+                    let encoded = self.term.borrow().encode_paste(&data);
+                    self.send_to_pty(&encoded);
+                }
             }
         }
     }
@@ -1196,6 +1311,12 @@ impl OutputHandler for AppState {
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
+impl ShmHandler for AppState {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
 impl SeatHandler for AppState {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
@@ -1216,6 +1337,11 @@ impl SeatHandler for AppState {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if self.data_device.is_none()
+            && let Some(ref ddm) = self.data_device_manager
+        {
+            self.data_device = Some(ddm.get_data_device(&self.qh, &seat));
+        }
         if capability == Capability::Keyboard
             && self.keyboard.is_none()
             && let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
@@ -1230,11 +1356,17 @@ impl SeatHandler for AppState {
         {
             self.keyboard = Some(kbd);
         }
-        if capability == Capability::Pointer
-            && self.pointer.is_none()
-            && let Ok(ptr) = self.seat_state.get_pointer(qh, &seat)
-        {
-            self.pointer = Some(ptr);
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let cursor_surface = self.compositor_state.create_surface(qh);
+            if let Ok(ptr) = self.seat_state.get_pointer_with_theme::<AppState, ()>(
+                qh,
+                &seat,
+                self.shm.wl_shm(),
+                cursor_surface,
+                ThemeSpec::System,
+            ) {
+                self.pointer = Some(ptr);
+            }
         }
     }
 
@@ -1250,10 +1382,10 @@ impl SeatHandler for AppState {
         {
             kbd.release();
         }
-        if capability == Capability::Pointer
-            && let Some(ptr) = self.pointer.take()
-        {
-            ptr.release();
+        if capability == Capability::Pointer {
+            self.pointer = None;
+            self.pointer_inside = false;
+            self.current_cursor = None;
         }
     }
 
@@ -1352,6 +1484,7 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
             shift: modifiers.shift,
             super_key: modifiers.logo,
         };
+        self.update_cursor(false);
     }
 
     fn update_repeat_info(
@@ -1383,7 +1516,17 @@ impl PointerHandler for AppState {
             let any_pressed = self.left_pressed || self.middle_pressed || self.right_pressed;
 
             match ev.kind {
+                PointerEventKind::Enter { serial, .. } => {
+                    self.last_serial = serial;
+                    self.pointer_inside = true;
+                    self.update_cursor(true);
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_inside = false;
+                    self.current_cursor = None;
+                }
                 PointerEventKind::Motion { .. } => {
+                    self.update_cursor(false);
                     let tracking = self.term.borrow().mouse_tracking_enabled();
                     if tracking && !self.modifiers.shift {
                         let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
@@ -1552,7 +1695,6 @@ impl PointerHandler for AppState {
                         }
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -1568,16 +1710,7 @@ impl DataDeviceHandler for AppState {
         _: f64,
         _: &wl_surface::WlSurface,
     ) {
-        if let Some(ref dd) = self.data_device
-            && dd.inner() == wl_data_device
-            && let Some(offer) = dd.data().drag_offer()
-        {
-            offer.accept_mime_type(offer.serial, Some("text/uri-list".to_string()));
-            offer.set_actions(
-                wl_data_device_manager::DndAction::Copy,
-                wl_data_device_manager::DndAction::Copy,
-            );
-        }
+        self.accept_drag_offer(wl_data_device);
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
@@ -1586,10 +1719,11 @@ impl DataDeviceHandler for AppState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_device::WlDataDevice,
+        wl_data_device: &wl_data_device::WlDataDevice,
         _: f64,
         _: f64,
     ) {
+        self.accept_drag_offer(wl_data_device);
     }
 
     fn selection(
@@ -1602,7 +1736,7 @@ impl DataDeviceHandler for AppState {
 
     fn drop_performed(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
         wl_data_device: &wl_data_device::WlDataDevice,
     ) {
@@ -1615,29 +1749,52 @@ impl DataDeviceHandler for AppState {
         let Some(offer) = dd.data().drag_offer() else {
             return;
         };
-        let Ok(mut pipe) = offer.receive("text/uri-list".to_string()) else {
+        let mime = offer.with_mime_types(|mimes| {
+            ["text/uri-list", "text/plain;charset=utf-8", "text/plain"]
+                .iter()
+                .find(|m| mimes.iter().any(|avail| avail == *m))
+                .map(|s| (*s).to_string())
+        });
+        let Some(mime) = mime else {
             offer.finish();
             return;
         };
-        let mut raw = String::new();
-        let _ = pipe.read_to_string(&mut raw);
-        offer.finish();
-
-        let paths = hints::parse_uri_list(&raw);
-        if paths.is_empty() {
+        let Ok(mut pipe) = offer.receive(mime.clone()) else {
+            offer.finish();
             return;
-        }
+        };
+        // Flush `wl_data_offer.receive` to the compositor immediately before reading the pipe
+        // on a helper thread so the drag source (e.g. `fex --drag`) receives `send` and writes.
+        let _ = conn.flush();
+        self.pending_drop = Some(offer);
+        let tx = self.pipe_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("forn-drop".into())
+            .spawn(move || {
+                let mut data = String::new();
+                let _ = pipe.read_to_string(&mut data);
+                let _ = tx.send(PipeResult::Drop { mime, data });
+            });
+    }
+}
 
-        match self.lua_host.fire_drop(&paths) {
-            KeyHookResult::Consumed => {}
-            KeyHookResult::SendText(text) => self.send_to_pty(text.as_bytes()),
-            KeyHookResult::PassThrough => {
-                let escaped: Vec<String> =
-                    paths.iter().map(|p| hints::shell_escape_path(p)).collect();
-                let payload = format!("{} ", escaped.join(" "));
-                self.send_to_pty(payload.as_bytes());
-                self.show_toast(format!("Dropped {} item(s)", paths.len()));
-            }
+impl AppState {
+    fn accept_drag_offer(&self, wl_data_device: &wl_data_device::WlDataDevice) {
+        if let Some(ref dd) = self.data_device
+            && dd.inner() == wl_data_device
+            && let Some(offer) = dd.data().drag_offer()
+        {
+            let mime = offer.with_mime_types(|mimes| {
+                ["text/uri-list", "text/plain;charset=utf-8", "text/plain"]
+                    .iter()
+                    .find(|m| mimes.iter().any(|avail| avail == *m))
+                    .map(|s| (*s).to_string())
+            });
+            offer.accept_mime_type(offer.serial, mime);
+            offer.set_actions(
+                wl_data_device_manager::DndAction::Copy,
+                wl_data_device_manager::DndAction::Copy,
+            );
         }
     }
 }
