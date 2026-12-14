@@ -32,6 +32,7 @@ forn.window = {
   rows = 30,
   padding = 8,
   opacity = 1.0,
+  drop_picker = "always", -- "always" | "shell" | "never" (GPU Copy/Move/Symlink/Paste/cd menu)
 }
 
 forn.cursor = {
@@ -113,6 +114,7 @@ forn.on.notify(function(_ev)
 end)
 
 forn.on.drop(function(_ev)
-  -- `_ev.paths` is the list of dropped files. Return `{ send = "..." }` or `true`
-  -- to override default shell-escaped path insertion.
+  -- `_ev` has `{ paths, alt_screen, cwd, ctrl, shift, alt, super }`.
+  -- Return `{ send = "..." }` or `true` to handle the drop yourself; return `nil`
+  -- to let `forn` open the GPU drop picker (or bracketed-paste paths).
 end)

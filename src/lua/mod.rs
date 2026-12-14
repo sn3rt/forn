@@ -13,8 +13,8 @@ use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 use serde_json::Value as JsonValue;
 
 use crate::config::{
-    Action, ColorConfig, Config, CursorShape, KeyCombo, KeyMods, LayerAnchor, LayerConfig, Rgb,
-    SymbolMapRule,
+    Action, ColorConfig, Config, CursorShape, DropPickerMode, KeyCombo, KeyMods, LayerAnchor,
+    LayerConfig, Rgb, SymbolMapRule,
 };
 use crate::ipc::{MAX_JSON_DEPTH, REMOTE_VERBS, check_json_depth};
 use crate::term::ScreenFormat;
@@ -373,8 +373,14 @@ impl LuaHost {
         false
     }
 
-    /// Fire `forn.on.drop` decision handlers (`ev = { paths = { ... } }`).
-    pub fn fire_drop(&self, paths: &[String]) -> KeyHookResult {
+    /// Fire `forn.on.drop` decision handlers
+    /// (`ev = { paths = {...}, alt_screen = bool, cwd = "...", ctrl/shift/alt/super = bool }`).
+    pub fn fire_drop(
+        &self,
+        paths: &[String],
+        alt_screen: bool,
+        mods: KeyMods,
+    ) -> KeyHookResult {
         let Ok(handlers) = self.event_list("drop") else {
             return KeyHookResult::PassThrough;
         };
@@ -390,7 +396,14 @@ impl LuaHost {
         for (i, p) in paths.iter().enumerate() {
             let _ = tbl_paths.raw_set(i + 1, p.as_str());
         }
+        let cwd = self.live_state.borrow().cwd.clone();
         let _ = ev.set("paths", tbl_paths);
+        let _ = ev.set("alt_screen", alt_screen);
+        let _ = ev.set("cwd", cwd);
+        let _ = ev.set("ctrl", mods.ctrl);
+        let _ = ev.set("shift", mods.shift);
+        let _ = ev.set("alt", mods.alt);
+        let _ = ev.set("super", mods.super_key);
 
         for i in 1..=handlers.raw_len() {
             let Ok(func) = handlers.raw_get::<Function>(i) else {
@@ -1136,6 +1149,26 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         }
         if let Some(shader) = win.get::<Option<String>>("shader").map_err(fmt_err)? {
             cfg.window.shader = Some(expand_tilde(&shader));
+        }
+        match win.get::<Value>("drop_picker").map_err(fmt_err)? {
+            Value::Nil => {}
+            Value::Boolean(b) => {
+                cfg.window.drop_picker = if b {
+                    DropPickerMode::Always
+                } else {
+                    DropPickerMode::Never
+                };
+            }
+            Value::String(s) => {
+                let txt = s.to_str().map_err(fmt_err)?;
+                cfg.window.drop_picker = DropPickerMode::parse(&txt)?;
+            }
+            other => {
+                return Err(format!(
+                    "forn.window.drop_picker expected string or boolean, got {}",
+                    other.type_name()
+                ));
+            }
         }
         if let Some(layer_tbl) = win.get::<Option<Table>>("layer").map_err(fmt_err)? {
             let mut lc = LayerConfig::default();

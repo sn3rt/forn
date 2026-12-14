@@ -47,14 +47,14 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
-use crate::config::{Action, Config, KeyCombo, KeyMods, LayerAnchor};
+use crate::config::{Action, Config, DropPickerMode, KeyCombo, KeyMods, LayerAnchor};
 use crate::font::FontAtlas;
-use crate::hints::{self, HintKind, HintMode};
+use crate::hints::{self, DropExecution, DropPicker, HintKind, HintMode};
 use crate::ipc::IpcServer;
 use crate::lua::{KeyHookResult, LiveCommand, LuaHost};
 use crate::portal;
 use crate::pty::Pty;
-use crate::render::{FrameOverlays, Renderer};
+use crate::render::{DropPickerHit, FrameOverlays, Renderer, drop_picker_hit_test};
 use crate::term::{FrameData, MouseInput, ProgressInfo, ProgressKind, Term, TermEffect};
 
 const DOUBLE_CLICK_MS: u128 = 350;
@@ -346,6 +346,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         sync_output_since: None,
         progress: None,
         hint_mode: HintMode::default(),
+        drop_picker: DropPicker::default(),
         search_input: String::new(),
         toast: None,
         frame_data: FrameData::default(),
@@ -441,6 +442,7 @@ struct AppState {
     sync_output_since: Option<Instant>,
     progress: Option<ProgressInfo>,
     hint_mode: HintMode,
+    drop_picker: DropPicker,
     search_input: String,
     toast: Option<(String, Instant)>,
     frame_data: FrameData,
@@ -800,6 +802,7 @@ impl AppState {
             hints: &visible_hints,
             hint_typed_len: self.hint_mode.typed.len(),
             hud_pills: &hud_pills,
+            drop_picker: self.drop_picker.active.then_some(&self.drop_picker),
             time_secs,
             bell_age_secs,
         };
@@ -835,7 +838,24 @@ impl AppState {
         let Some(ref ptr) = self.pointer else {
             return;
         };
-        let desired = if self.modifiers.ctrl {
+        let desired = if self.drop_picker.active {
+            let (phys_w, phys_h) = self.physical_size();
+            let m = self.atlas.metrics();
+            let px = (self.pointer_x * self.scale_factor) as f32;
+            let py = (self.pointer_y * self.scale_factor) as f32;
+            match drop_picker_hit_test(
+                phys_w,
+                phys_h,
+                m.width,
+                m.height,
+                self.drop_picker.actions().len(),
+                px,
+                py,
+            ) {
+                DropPickerHit::Row(_) => CursorIcon::Pointer,
+                _ => CursorIcon::Default,
+            }
+        } else if self.modifiers.ctrl {
             let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
             if self.term.borrow().hyperlink_at(col, row).is_some() {
                 CursorIcon::Pointer
@@ -917,23 +937,83 @@ impl AppState {
                     if paths.is_empty() {
                         return;
                     }
-                    match self.lua_host.fire_drop(&paths) {
+                    let alt_screen = self.term.borrow().is_alt_screen();
+                    match self.lua_host.fire_drop(&paths, alt_screen, self.modifiers) {
                         KeyHookResult::Consumed => {}
                         KeyHookResult::SendText(text) => self.send_to_pty(text.as_bytes()),
                         KeyHookResult::PassThrough => {
-                            let escaped: Vec<String> =
-                                paths.iter().map(|p| hints::shell_escape_path(p)).collect();
-                            let payload = format!("{} ", escaped.join(" "));
-                            // Wrap in bracketed paste when mode 2004 is enabled (matches Kitty,
-                            // letting TUIs like `fex` distinguish drops from typed keystrokes).
-                            let encoded = self.term.borrow().encode_paste(&payload);
-                            self.send_to_pty(&encoded);
-                            self.show_toast(format!("Dropped {} item(s)", paths.len()));
+                            let use_picker = match self.config.window.drop_picker {
+                                DropPickerMode::Always => true,
+                                DropPickerMode::Shell => !alt_screen,
+                                DropPickerMode::Never => false,
+                            };
+                            if use_picker {
+                                self.hint_mode.cancel();
+                                self.term.borrow_mut().search_close();
+                                self.drop_picker.open(paths);
+                                self.term.borrow_mut().mark_dirty();
+                                self.update_cursor(false);
+                            } else {
+                                let escaped: Vec<String> =
+                                    paths.iter().map(|p| hints::shell_escape_path(p)).collect();
+                                let payload = format!("{} ", escaped.join(" "));
+                                // Wrap in bracketed paste when mode 2004 is enabled (matches Kitty,
+                                // letting TUIs like `fex` distinguish drops from typed keystrokes).
+                                let encoded = self.term.borrow().encode_paste(&payload);
+                                self.send_to_pty(&encoded);
+                                self.show_toast(format!("Dropped {} item(s)", paths.len()));
+                            }
                         }
                     }
                 } else {
                     let encoded = self.term.borrow().encode_paste(&data);
                     self.send_to_pty(&encoded);
+                }
+            }
+        }
+    }
+
+    fn execute_drop(&mut self, exec: DropExecution) {
+        match exec {
+            DropExecution::Paste { payload, count } => {
+                let encoded = self.term.borrow().encode_paste(&payload);
+                self.send_to_pty(&encoded);
+                self.show_toast(format!("Dropped {count} item(s)"));
+            }
+            DropExecution::Command { cmd, toast } => {
+                self.send_to_pty(cmd.as_bytes());
+                self.show_toast(toast);
+            }
+        }
+        self.term.borrow_mut().mark_dirty();
+        self.update_cursor(false);
+    }
+
+    fn handle_drop_picker_key(&mut self, event: &KeyEvent) {
+        match event.keysym {
+            Keysym::Escape => {
+                self.drop_picker.cancel();
+                self.term.borrow_mut().mark_dirty();
+                self.update_cursor(false);
+            }
+            Keysym::Up | Keysym::k | Keysym::K => {
+                self.drop_picker.move_up();
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::Down | Keysym::j | Keysym::J => {
+                self.drop_picker.move_down();
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                if let Some(exec) = self.drop_picker.confirm() {
+                    self.execute_drop(exec);
+                }
+            }
+            _ => {
+                if let Some(ch) = event.keysym.key_char()
+                    && let Some(exec) = self.drop_picker.select_key(ch)
+                {
+                    self.execute_drop(exec);
                 }
             }
         }
@@ -1128,6 +1208,12 @@ impl AppState {
 
     fn handle_key(&mut self, event: KeyEvent, action: vt_key::Action) {
         // Modal overlays intercept key presses before normal terminal dispatch.
+        if self.drop_picker.active {
+            if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
+                self.handle_drop_picker_key(&event);
+            }
+            return;
+        }
         if self.hint_mode.active {
             if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
                 self.handle_hint_key(&event);
@@ -1526,6 +1612,24 @@ impl PointerHandler for AppState {
                     self.current_cursor = None;
                 }
                 PointerEventKind::Motion { .. } => {
+                    if self.drop_picker.active {
+                        let m = self.atlas.metrics();
+                        if let DropPickerHit::Row(idx) = drop_picker_hit_test(
+                            phys_w,
+                            phys_h,
+                            m.width,
+                            m.height,
+                            self.drop_picker.actions().len(),
+                            px,
+                            py,
+                        ) && self.drop_picker.selected != idx
+                        {
+                            self.drop_picker.selected = idx;
+                            self.term.borrow_mut().mark_dirty();
+                        }
+                        self.update_cursor(false);
+                        continue;
+                    }
                     self.update_cursor(false);
                     let tracking = self.term.borrow().mouse_tracking_enabled();
                     if tracking && !self.modifiers.shift {
@@ -1549,6 +1653,34 @@ impl PointerHandler for AppState {
                 }
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
+
+                    if self.drop_picker.active {
+                        if button == BTN_LEFT {
+                            let m = self.atlas.metrics();
+                            match drop_picker_hit_test(
+                                phys_w,
+                                phys_h,
+                                m.width,
+                                m.height,
+                                self.drop_picker.actions().len(),
+                                px,
+                                py,
+                            ) {
+                                DropPickerHit::Row(idx) => {
+                                    if let Some(exec) = self.drop_picker.execute_index(idx) {
+                                        self.execute_drop(exec);
+                                    }
+                                }
+                                DropPickerHit::Outside => {
+                                    self.drop_picker.cancel();
+                                    self.term.borrow_mut().mark_dirty();
+                                    self.update_cursor(false);
+                                }
+                                DropPickerHit::InsideCard => {}
+                            }
+                        }
+                        continue;
+                    }
 
                     // Ctrl+Left-Click: open OSC 8 hyperlink (or URL under cursor).
                     if button == BTN_LEFT && self.modifiers.ctrl {
@@ -1625,6 +1757,9 @@ impl PointerHandler for AppState {
                 }
                 PointerEventKind::Release { button, serial, .. } => {
                     self.last_serial = serial;
+                    if self.drop_picker.active {
+                        continue;
+                    }
                     let vt_btn = match button {
                         BTN_LEFT => {
                             self.left_pressed = false;
@@ -1667,6 +1802,16 @@ impl PointerHandler for AppState {
                     } else {
                         0
                     };
+                    if self.drop_picker.active {
+                        if steps < 0 {
+                            self.drop_picker.move_up();
+                            self.term.borrow_mut().mark_dirty();
+                        } else if steps > 0 {
+                            self.drop_picker.move_down();
+                            self.term.borrow_mut().mark_dirty();
+                        }
+                        continue;
+                    }
                     if steps != 0 {
                         let tracking = self.term.borrow().mouse_tracking_enabled();
                         if tracking && !self.modifiers.shift {

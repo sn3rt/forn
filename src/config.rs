@@ -246,6 +246,30 @@ impl Default for LayerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DropPickerMode {
+    /// Always show the GPU drop-action picker (Copy / Move / Symlink / Paste / cd).
+    #[default]
+    Always,
+    /// Show the picker only on the normal screen; pass straight through on alt-screen TUIs.
+    Shell,
+    /// Never show the picker; always insert dropped paths via bracketed paste.
+    Never,
+}
+
+impl DropPickerMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "always" | "on" | "true" => Ok(Self::Always),
+            "shell" | "normal" => Ok(Self::Shell),
+            "never" | "off" | "false" => Ok(Self::Never),
+            other => Err(format!(
+                "invalid drop_picker '{other}' (expected always, shell, or never)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
     pub title: String,
@@ -259,6 +283,8 @@ pub struct WindowConfig {
     pub shader: Option<PathBuf>,
     /// When set, attach as a `zwlr_layer_shell_v1` surface instead of `xdg_toplevel`.
     pub layer: Option<LayerConfig>,
+    /// Controls the built-in GPU drop-action picker (`always` | `shell` | `never`).
+    pub drop_picker: DropPickerMode,
 }
 
 impl Default for WindowConfig {
@@ -273,6 +299,7 @@ impl Default for WindowConfig {
             opacity: 1.0,
             shader: None,
             layer: None,
+            drop_picker: DropPickerMode::Always,
         }
     }
 }

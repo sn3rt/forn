@@ -1,7 +1,192 @@
 //! Keyboard hint mode (URLs, file paths with `:line`, git commit SHAs) and
 //! helper utilities for opening links and shell-escaping dropped paths.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+// ------------------------------------------------------------ GPU Drop Picker
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropActionKind {
+    Copy,
+    Move,
+    Symlink,
+    PastePath,
+    Cd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropActionItem {
+    pub kind: DropActionKind,
+    pub key: char,
+    pub label: &'static str,
+    pub detail: &'static str,
+}
+
+/// Resulting action produced when the user picks an item from the GPU drop modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropExecution {
+    /// Send via bracketed paste (`encode_paste`) so shells & TUIs like `fex` detect a drop.
+    Paste { payload: String, count: usize },
+    /// Write a shell command directly to the PTY and display a toast.
+    Command { cmd: String, toast: String },
+}
+
+const DROP_ACTIONS: [DropActionItem; 5] = [
+    DropActionItem {
+        kind: DropActionKind::Copy,
+        key: 'c',
+        label: "Copy here",
+        detail: "cp -ri ... .",
+    },
+    DropActionItem {
+        kind: DropActionKind::Move,
+        key: 'm',
+        label: "Move here",
+        detail: "mv -i ... .",
+    },
+    DropActionItem {
+        kind: DropActionKind::Symlink,
+        key: 'l',
+        label: "Symlink here",
+        detail: "ln -s ... .",
+    },
+    DropActionItem {
+        kind: DropActionKind::PastePath,
+        key: 'p',
+        label: "Paste path(s)",
+        detail: "insert / forward",
+    },
+    DropActionItem {
+        kind: DropActionKind::Cd,
+        key: 'd',
+        label: "cd to folder",
+        detail: "change dir",
+    },
+];
+
+/// Lightweight modal state for the GPU drag-and-drop action picker.
+#[derive(Debug, Default)]
+pub struct DropPicker {
+    pub active: bool,
+    pub paths: Vec<String>,
+    pub selected: usize,
+}
+
+impl DropPicker {
+    pub fn open(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.paths = paths;
+        self.selected = 0;
+        self.active = true;
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.paths.clear();
+        self.selected = 0;
+    }
+
+    pub fn actions(&self) -> &'static [DropActionItem] {
+        &DROP_ACTIONS
+    }
+
+    pub fn header(&self) -> String {
+        if self.paths.len() == 1 {
+            let p = Path::new(&self.paths[0]);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.paths[0]);
+            let mut clipped: String = name.chars().take(28).collect();
+            if name.chars().count() > 28 {
+                clipped.push('…');
+            }
+            format!("Drop: {clipped}")
+        } else {
+            format!("Drop: {} items", self.paths.len())
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        let len = DROP_ACTIONS.len();
+        self.selected = if self.selected == 0 {
+            len - 1
+        } else {
+            self.selected - 1
+        };
+    }
+
+    pub fn move_down(&mut self) {
+        self.selected = (self.selected + 1) % DROP_ACTIONS.len();
+    }
+
+    pub fn confirm(&mut self) -> Option<DropExecution> {
+        self.execute_index(self.selected)
+    }
+
+    pub fn select_key(&mut self, ch: char) -> Option<DropExecution> {
+        let lower = ch.to_ascii_lowercase();
+        let idx = DROP_ACTIONS.iter().position(|a| a.key == lower)?;
+        self.execute_index(idx)
+    }
+
+    pub fn execute_index(&mut self, idx: usize) -> Option<DropExecution> {
+        let action = *DROP_ACTIONS.get(idx)?;
+        if !self.active || self.paths.is_empty() {
+            return None;
+        }
+        let paths = std::mem::take(&mut self.paths);
+        self.active = false;
+        self.selected = 0;
+
+        let count = paths.len();
+        let escaped_list = paths
+            .iter()
+            .map(|p| shell_escape_path(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        match action.kind {
+            DropActionKind::Copy => Some(DropExecution::Command {
+                cmd: format!("cp -ri -- {escaped_list} .\r"),
+                toast: format!("Copy {count} item(s) here"),
+            }),
+            DropActionKind::Move => Some(DropExecution::Command {
+                cmd: format!("mv -i -- {escaped_list} .\r"),
+                toast: format!("Move {count} item(s) here"),
+            }),
+            DropActionKind::Symlink => Some(DropExecution::Command {
+                cmd: format!("ln -s -- {escaped_list} .\r"),
+                toast: format!("Symlink {count} item(s) here"),
+            }),
+            DropActionKind::PastePath => Some(DropExecution::Paste {
+                payload: format!("{escaped_list} "),
+                count,
+            }),
+            DropActionKind::Cd => {
+                let first = Path::new(&paths[0]);
+                let target = if first.is_dir() {
+                    first.to_string_lossy().into_owned()
+                } else {
+                    first
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| paths[0].clone())
+                };
+                let esc = shell_escape_path(&target);
+                Some(DropExecution::Command {
+                    cmd: format!("cd -- {esc}\r"),
+                    toast: "Changed directory".to_string(),
+                })
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintKind {
@@ -294,6 +479,52 @@ mod tests {
         assert_eq!(
             shell_escape_path("/home/user/my file.png"),
             "'/home/user/my file.png'"
+        );
+    }
+
+    #[test]
+    fn drop_picker_builds_copy_move_symlink_paste_and_cd_commands() {
+        let mut picker = DropPicker::default();
+        picker.open(vec!["/tmp/hello world.txt".into()]);
+        assert!(picker.active);
+        assert_eq!(picker.header(), "Drop: hello world.txt");
+
+        assert_eq!(
+            picker.select_key('c'),
+            Some(DropExecution::Command {
+                cmd: "cp -ri -- '/tmp/hello world.txt' .\r".into(),
+                toast: "Copy 1 item(s) here".into(),
+            })
+        );
+        assert!(!picker.active);
+
+        picker.open(vec!["/tmp/a".into(), "/tmp/b".into()]);
+        assert_eq!(picker.header(), "Drop: 2 items");
+        picker.move_down(); // Move
+        assert_eq!(
+            picker.confirm(),
+            Some(DropExecution::Command {
+                cmd: "mv -i -- /tmp/a /tmp/b .\r".into(),
+                toast: "Move 2 item(s) here".into(),
+            })
+        );
+
+        picker.open(vec!["/tmp/a".into()]);
+        assert_eq!(
+            picker.select_key('p'),
+            Some(DropExecution::Paste {
+                payload: "/tmp/a ".into(),
+                count: 1,
+            })
+        );
+
+        picker.open(vec!["/tmp/file.txt".into()]);
+        assert_eq!(
+            picker.select_key('d'),
+            Some(DropExecution::Command {
+                cmd: "cd -- /tmp\r".into(),
+                toast: "Changed directory".into(),
+            })
         );
     }
 }

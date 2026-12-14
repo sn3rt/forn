@@ -560,6 +560,14 @@ impl Term {
         self.terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false)
     }
 
+    /// Returns `true` when the terminal is currently displaying the alternate screen buffer
+    /// (e.g. a full-screen TUI like `fex`, `nvim`, or `hexe`).
+    pub fn is_alt_screen(&self) -> bool {
+        self.terminal.mode(Mode::ALT_SCREEN_SAVE).unwrap_or(false)
+            || self.terminal.mode(Mode::ALT_SCREEN).unwrap_or(false)
+            || self.terminal.mode(Mode::ALT_SCREEN_LEGACY).unwrap_or(false)
+    }
+
     /// Jump to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt.
     pub fn jump_prompt(&mut self, delta: isize) {
         let _ = self
