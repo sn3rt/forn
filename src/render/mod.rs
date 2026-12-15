@@ -291,6 +291,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
+    max_texture_dim: u32,
     is_srgb_surface: bool,
     screen_buf: wgpu::Buffer,
     screen_bind_group: wgpu::BindGroup,
@@ -382,13 +383,27 @@ impl Renderer {
             );
         }
 
+        let adapter_limits = adapter.limits();
+        let mut required_limits =
+            wgpu::Limits::downlevel_defaults().or_worse_values_from(&adapter_limits);
+        required_limits.max_texture_dimension_1d = adapter_limits.max_texture_dimension_1d;
+        required_limits.max_texture_dimension_2d = adapter_limits.max_texture_dimension_2d;
+        required_limits.max_texture_dimension_3d = adapter_limits.max_texture_dimension_3d;
+        required_limits.max_texture_array_layers = adapter_limits.max_texture_array_layers;
+
         let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("forn-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits,
             ..Default::default()
         }))
         .map_err(|e| format!("failed to open Vulkan device: {e}"))?;
+
+        device.on_uncaptured_error(std::sync::Arc::new(|err| {
+            eprintln!("forn: wgpu error: {err}");
+        }));
+
+        let max_texture_dim = device.limits().max_texture_dimension_2d.max(1);
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -424,8 +439,8 @@ impl Renderer {
             caps.present_modes[0]
         };
 
-        let w = width.max(1);
-        let h = height.max(1);
+        let w = width.clamp(1, max_texture_dim);
+        let h = height.clamp(1, max_texture_dim);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -670,6 +685,7 @@ impl Renderer {
             device,
             queue,
             surface_config,
+            max_texture_dim,
             is_srgb_surface,
             screen_buf,
             screen_bind_group,
@@ -842,8 +858,8 @@ impl Renderer {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("forn-offscreen"),
             size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width: width.clamp(1, self.max_texture_dim),
+                height: height.clamp(1, self.max_texture_dim),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -872,11 +888,13 @@ impl Renderer {
         (tex, view, bg)
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+    /// Resize the Vulkan swapchain (and optional post-process offscreen target), clamping to
+    /// the device's `max_texture_dimension_2d`. Returns the actual configured `(width, height)`.
+    pub fn resize(&mut self, width: u32, height: u32) -> (u32, u32) {
+        let w = width.clamp(1, self.max_texture_dim);
+        let h = height.clamp(1, self.max_texture_dim);
         if self.surface_config.width == w && self.surface_config.height == h {
-            return;
+            return (w, h);
         }
         self.surface_config.width = w;
         self.surface_config.height = h;
@@ -900,6 +918,7 @@ impl Renderer {
                 p.height = h;
             }
         }
+        (w, h)
     }
 
     /// Render a terminal frame snapshot (plus progress/hints/HUD overlays and optional
@@ -1758,6 +1777,17 @@ impl Renderer {
     }
 
     fn upload_kitty_image(&mut self, pix: &KittyImagePixels) {
+        if pix.width == 0
+            || pix.height == 0
+            || pix.width > self.max_texture_dim
+            || pix.height > self.max_texture_dim
+        {
+            eprintln!(
+                "forn: skipping kitty image {} ({}x{} exceeds GPU max texture dim {})",
+                pix.image_id, pix.width, pix.height, self.max_texture_dim
+            );
+            return;
+        }
         let format = if self.is_srgb_surface {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {

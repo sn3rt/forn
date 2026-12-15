@@ -709,7 +709,7 @@ impl AppState {
             self.shell_surface.wl_surface().set_buffer_scale(int_scale);
         }
 
-        self.renderer.resize(phys_w, phys_h);
+        let (phys_w, phys_h) = self.renderer.resize(phys_w, phys_h);
 
         let usable_w = phys_w.saturating_sub(pad_x * 2);
         let usable_h = phys_h.saturating_sub(pad_y * 2);
