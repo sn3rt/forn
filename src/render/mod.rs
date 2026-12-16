@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
+use kine::spring::Spring;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use wgpu::util::DeviceExt;
 
 use crate::boxdraw;
-use crate::config::{ColorConfig, CursorShape, Rgb};
+use crate::config::{AnimationConfig, ColorConfig, CursorShape, Rgb};
 use crate::font::{ATLAS_SIZE, FontAtlas, GlyphKey, char_may_ligate};
 use crate::hints::{DropPicker, Hint};
 use crate::term::{CellText, FrameData, KittyImagePixels, KittyLayer, ProgressInfo, ProgressKind};
@@ -40,6 +42,16 @@ struct PostUniform {
 struct RectInstance {
     pos: [f32; 2],
     size: [f32; 2],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QuadInstance {
+    tl: [f32; 2],
+    tr: [f32; 2],
+    br: [f32; 2],
+    bl: [f32; 2],
     color: [f32; 4],
 }
 
@@ -153,14 +165,21 @@ fn push_bg_rect(buf: &mut GpuInstanceBuf<RectInstance>, x: f32, y: f32, w: f32, 
 
 /// Optional GPU HUD, layout padding/opacity & effect overlays passed into each rendered frame.
 pub struct FrameOverlays<'a> {
+    pub now: Instant,
+    pub animations: &'a AnimationConfig,
     pub pad_x: f32,
     pub pad_y: f32,
     pub opacity: f32,
     pub progress: Option<ProgressInfo>,
     pub hints: &'a [&'a Hint],
     pub hint_typed_len: usize,
-    pub hud_pills: &'a [String],
+    /// `(label, visibility 0.0..=1.0)` for top-right GPU HUD pills / animated toasts.
+    pub hud_pills: &'a [(String, f32)],
     pub drop_picker: Option<&'a DropPicker>,
+    /// Eased `0.0..=1.0` visibility for the drop-picker modal (drives fade + subtle glide).
+    pub drop_picker_progress: f32,
+    /// Eased `0.0..=1.0` intensity for the built-in `kine::clock::Timeline` visual-bell pulse.
+    pub bell_intensity: f32,
     pub time_secs: f32,
     pub bell_age_secs: f32,
 }
@@ -300,17 +319,21 @@ pub struct Renderer {
     image_bind_group_layout: wgpu::BindGroupLayout,
     image_sampler: wgpu::Sampler,
     rect_pipeline: wgpu::RenderPipeline,
+    quad_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     gpu_images: HashMap<u32, GpuImage>,
     bg_buf: GpuInstanceBuf<RectInstance>,
     fg_buf: GpuInstanceBuf<RectInstance>,
+    cursor_quad_buf: GpuInstanceBuf<QuadInstance>,
     glyph_buf: GpuInstanceBuf<GlyphInstance>,
     ov_rect_buf: GpuInstanceBuf<RectInstance>,
     ov_glyph_buf: GpuInstanceBuf<GlyphInstance>,
     img_buf: GpuInstanceBuf<ImageInstance>,
     img_draw_ids: Vec<(u32, u32)>,
     post: Option<PostProcessState>,
+    cursor_spring: Option<Spring<2>>,
+    cursor_spring_settled: bool,
     last_cursor_pos: [f32; 2],
     prev_cursor_pos: [f32; 2],
     last_cursor_move_time: f32,
@@ -603,6 +626,42 @@ impl Renderer {
             cache: None,
         });
 
+        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quad-pipeline"),
+            layout: Some(&rect_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_quad"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2,
+                        1 => Float32x2,
+                        2 => Float32x2,
+                        3 => Float32x2,
+                        4 => Float32x4,
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_rect"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(premul_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let tex_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tex-pipeline-layout"),
             bind_group_layouts: &[Some(&screen_bgl), Some(&tex_bgl)],
@@ -694,17 +753,21 @@ impl Renderer {
             image_bind_group_layout: tex_bgl,
             image_sampler,
             rect_pipeline,
+            quad_pipeline,
             glyph_pipeline,
             image_pipeline,
             gpu_images: HashMap::new(),
             bg_buf: GpuInstanceBuf::new("bg-rects"),
             fg_buf: GpuInstanceBuf::new("fg-rects"),
+            cursor_quad_buf: GpuInstanceBuf::new("cursor-quads"),
             glyph_buf: GpuInstanceBuf::new("glyphs"),
             ov_rect_buf: GpuInstanceBuf::new("ov-rects"),
             ov_glyph_buf: GpuInstanceBuf::new("ov-glyphs"),
             img_buf: GpuInstanceBuf::new("kitty-imgs"),
             img_draw_ids: Vec::new(),
             post: None,
+            cursor_spring: None,
+            cursor_spring_settled: true,
             last_cursor_pos: [0.0, 0.0],
             prev_cursor_pos: [0.0, 0.0],
             last_cursor_move_time: -100.0,
@@ -720,7 +783,24 @@ impl Renderer {
         self.post.is_some() && (time_secs - self.last_cursor_move_time) < 0.25
     }
 
+    /// Returns `true` while any `kine` cursor spring or post-shader animation is still in flight.
+    /// Once the final crisp settled frame has been drawn, returns `false` so `forn` sleeps at 0% idle CPU.
+    pub fn has_active_animations(&self, now: Instant, time_secs: f32) -> bool {
+        let _ = now;
+        (self.cursor_spring.is_some() && !self.cursor_spring_settled)
+            || self.post_animation_active(time_secs)
+    }
+
+    /// Snap/clear cursor spring state (e.g. on window resize or font zoom so the cursor
+    /// doesn't fly across the resized grid).
+    pub fn reset_cursor_spring(&mut self) {
+        self.cursor_spring = None;
+        self.cursor_spring_settled = true;
+    }
+
     /// Install or clear a custom WGSL post-process fragment shader (`forn.window.shader`).
+    /// Automatically injects `POST_PRELUDE` and `kine::shaders::wgsl` helpers unless the shader
+    /// defines its own vertex entry point.
     /// Validation errors are caught via a wgpu error scope so a bad shader never crashes `forn`.
     pub fn set_post_shader(&mut self, wgsl_source: Option<&str>) -> Result<(), String> {
         let Some(src) = wgsl_source else {
@@ -728,11 +808,7 @@ impl Renderer {
             return Ok(());
         };
 
-        let full_src = if src.contains("fn vs_post") || src.contains("fn vs_main") {
-            src.to_string()
-        } else {
-            format!("{POST_PRELUDE}\n{src}")
-        };
+        let full_src = compose_post_shader(src);
         let vs_entry = if full_src.contains("fn vs_main") {
             "vs_main"
         } else {
@@ -954,6 +1030,7 @@ impl Renderer {
 
         self.bg_buf.clear();
         self.fg_buf.clear();
+        self.cursor_quad_buf.clear();
         self.glyph_buf.clear();
         self.ov_rect_buf.clear();
         self.ov_glyph_buf.clear();
@@ -1192,51 +1269,122 @@ impl Renderer {
             });
         }
 
-        // 3. Cursor rect(s) + track cursor motion for custom post-process shaders (Phase 4)
+        // 3. Cursor rect/quad driven by `kine::spring::Spring<2>` + `kine::effects::cursor::CursorTrail`
         let mut cursor_pos = self.last_cursor_pos;
+        let animate_cursor = overlays.animations.enabled && overlays.animations.cursor.enabled;
         if let Some(cur) = frame.cursor {
             let cx = pad_x + cur.col as f32 * cw;
             let cy = pad_y + cur.row as f32 * ch;
-            if (cx - self.last_cursor_pos[0]).abs() > 0.5 || (cy - self.last_cursor_pos[1]).abs() > 0.5 {
+            let moved = (cx - self.last_cursor_pos[0]).abs() > 0.5
+                || (cy - self.last_cursor_pos[1]).abs() > 0.5;
+            if moved {
                 self.prev_cursor_pos = self.last_cursor_pos;
                 self.last_cursor_pos = [cx, cy];
                 self.last_cursor_move_time = overlays.time_secs;
             }
             cursor_pos = [cx, cy];
 
+            let (rx, ry, vx, vy) = if animate_cursor {
+                let params = overlays.animations.cursor.spring_params();
+                let target = [cx as f64, cy as f64];
+                let spring = match self.cursor_spring {
+                    Some(prev) => {
+                        let [tx, ty] = prev.target();
+                        if (tx - target[0]).abs() > 0.5 || (ty - target[1]).abs() > 0.5 {
+                            prev.retarget(target, overlays.now, params)
+                        } else {
+                            prev
+                        }
+                    }
+                    None => Spring::new(target, [0.0, 0.0], target, overlays.now, params),
+                };
+                self.cursor_spring = Some(spring);
+                if spring.arrived_px(overlays.now) {
+                    self.cursor_spring_settled = true;
+                    (cx, cy, 0.0_f32, 0.0_f32)
+                } else {
+                    self.cursor_spring_settled = false;
+                    let (pos, vel) = spring.at(overlays.now);
+                    (pos[0] as f32, pos[1] as f32, vel[0] as f32, vel[1] as f32)
+                }
+            } else {
+                self.cursor_spring = None;
+                self.cursor_spring_settled = true;
+                (cx, cy, 0.0_f32, 0.0_f32)
+            };
+
             let cur_color = colors.cursor.to_f32_rgba(0.85);
             match (cur.shape, cur.hollow) {
                 (CursorShape::Block, false) => {
-                    self.fg_buf.push(RectInstance {
-                        pos: [cx, cy],
-                        size: [cw, ch],
-                        color: cur_color,
-                    });
+                    if animate_cursor
+                        && overlays.animations.cursor.smear
+                        && vx.hypot(vy) > 1.0
+                    {
+                        let quad = overlays
+                            .animations
+                            .cursor
+                            .trail()
+                            .compute(rx, ry, cw, ch, vx, vy);
+                        self.cursor_quad_buf.push(QuadInstance {
+                            tl: quad.corners[0],
+                            tr: quad.corners[1],
+                            br: quad.corners[2],
+                            bl: quad.corners[3],
+                            color: cur_color,
+                        });
+                    } else {
+                        self.fg_buf.push(RectInstance {
+                            pos: [rx, ry],
+                            size: [cw, ch],
+                            color: cur_color,
+                        });
+                    }
                 }
                 (CursorShape::Block, true) => {
                     let t = 1.5_f32.max(cw * 0.12);
-                    self.fg_buf.push(RectInstance { pos: [cx, cy], size: [cw, t], color: cur_color });
-                    self.fg_buf.push(RectInstance { pos: [cx, cy + ch - t], size: [cw, t], color: cur_color });
-                    self.fg_buf.push(RectInstance { pos: [cx, cy], size: [t, ch], color: cur_color });
-                    self.fg_buf.push(RectInstance { pos: [cx + cw - t, cy], size: [t, ch], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [rx, ry], size: [cw, t], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [rx, ry + ch - t], size: [cw, t], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [rx, ry], size: [t, ch], color: cur_color });
+                    self.fg_buf.push(RectInstance { pos: [rx + cw - t, ry], size: [t, ch], color: cur_color });
                 }
                 (CursorShape::Bar, _) => {
                     let t = 2.0_f32.max(cw * 0.15);
-                    self.fg_buf.push(RectInstance {
-                        pos: [cx, cy],
-                        size: [t, ch],
-                        color: cur_color,
-                    });
+                    if animate_cursor
+                        && overlays.animations.cursor.smear
+                        && vx.hypot(vy) > 1.0
+                    {
+                        let quad = overlays
+                            .animations
+                            .cursor
+                            .trail()
+                            .compute(rx, ry, t, ch, vx, vy);
+                        self.cursor_quad_buf.push(QuadInstance {
+                            tl: quad.corners[0],
+                            tr: quad.corners[1],
+                            br: quad.corners[2],
+                            bl: quad.corners[3],
+                            color: cur_color,
+                        });
+                    } else {
+                        self.fg_buf.push(RectInstance {
+                            pos: [rx, ry],
+                            size: [t, ch],
+                            color: cur_color,
+                        });
+                    }
                 }
                 (CursorShape::Underline, _) => {
                     let t = 2.0_f32.max(ch * 0.1);
                     self.fg_buf.push(RectInstance {
-                        pos: [cx, cy + ch - t],
+                        pos: [rx, ry + ch - t],
                         size: [cw, t],
                         color: cur_color,
                     });
                 }
             }
+        } else {
+            self.cursor_spring = None;
+            self.cursor_spring_settled = true;
         }
 
         // 4. OSC 9;4 Top Progress Bar (Phase 2)
@@ -1331,25 +1479,30 @@ impl Renderer {
             let pill_pad_y = (ch * 0.2).round().max(3.0);
             let pill_h = ch + pill_pad_y * 2.0;
 
-            for text in overlays.hud_pills {
+            for (text, vis) in overlays.hud_pills {
+                let alpha = vis.clamp(0.0, 1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let slide_x = ((1.0 - alpha) * 10.0).round();
                 let text_w = text.chars().count() as f32 * cw;
                 let pill_w = text_w + pill_pad_x * 2.0;
-                let pill_x = (win_w - pad_x.max(8.0) - pill_w).max(4.0);
+                let pill_x = (win_w - pad_x.max(8.0) - pill_w).max(4.0) + slide_x;
 
                 self.ov_rect_buf.push(RectInstance {
                     pos: [pill_x - 1.0, pill_y - 1.0],
                     size: [pill_w + 2.0, pill_h + 2.0],
-                    color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.65),
+                    color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.65 * alpha),
                 });
                 self.ov_rect_buf.push(RectInstance {
                     pos: [pill_x, pill_y],
                     size: [pill_w, pill_h],
-                    color: Rgb::new(0x1f, 0x23, 0x35).to_f32_rgba(0.94),
+                    color: Rgb::new(0x1f, 0x23, 0x35).to_f32_rgba(0.94 * alpha),
                 });
 
                 let text_x0 = pill_x + pill_pad_x;
                 let text_y = pill_y + pill_pad_y;
-                let text_col = Rgb::new(0xc0, 0xca, 0xf5).to_f32_rgba(1.0);
+                let text_col = Rgb::new(0xc0, 0xca, 0xf5).to_f32_rgba(alpha);
                 for (ci, c) in text.chars().enumerate() {
                     if let Some(g) = atlas.get_or_rasterize(GlyphKey {
                         ch: c,
@@ -1374,44 +1527,50 @@ impl Renderer {
             }
         }
 
-        // 7. Centered GPU Drop-Action Picker Modal (Copy / Move / Symlink / Paste / cd)
+        // 7. Centered GPU Drop-Action Picker Modal (animated fade + slide via `kine::clock::Timeline`)
+        let drop_alpha = overlays.drop_picker_progress.clamp(0.0, 1.0);
         if let Some(picker) = overlays.drop_picker
-            && picker.active
+            && drop_alpha > 0.01
         {
             let win_h = self.surface_config.height as f32;
             let actions = picker.actions();
-            let layout = drop_card_layout(win_w, win_h, cw, ch, actions.len());
+            let mut layout = drop_card_layout(win_w, win_h, cw, ch, actions.len());
+            let y_shift = ((1.0 - drop_alpha) * 14.0).round();
+            layout.card_y += y_shift;
+            layout.rows_y0 += y_shift;
+            layout.footer_y += y_shift;
 
             // Subtle dark backdrop scrim over the terminal.
             self.ov_rect_buf.push(RectInstance {
                 pos: [0.0, 0.0],
                 size: [win_w, win_h],
-                color: [0.04, 0.05, 0.08, 0.42],
+                color: [0.04, 0.05, 0.08, 0.42 * drop_alpha],
             });
             // 1.5px accent border + card body.
             self.ov_rect_buf.push(RectInstance {
                 pos: [layout.card_x - 1.5, layout.card_y - 1.5],
                 size: [layout.card_w + 3.0, layout.card_h + 3.0],
-                color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.85),
+                color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.85 * drop_alpha),
             });
             self.ov_rect_buf.push(RectInstance {
                 pos: [layout.card_x, layout.card_y],
                 size: [layout.card_w, layout.card_h],
-                color: Rgb::new(0x1f, 0x23, 0x35).to_f32_rgba(0.97),
+                color: Rgb::new(0x1f, 0x23, 0x35).to_f32_rgba(0.97 * drop_alpha),
             });
             // Header & footer dividers.
             self.ov_rect_buf.push(RectInstance {
                 pos: [layout.card_x, layout.rows_y0 - 1.0],
                 size: [layout.card_w, 1.0],
-                color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.85),
+                color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.85 * drop_alpha),
             });
             self.ov_rect_buf.push(RectInstance {
                 pos: [layout.card_x, layout.footer_y - 1.0],
                 size: [layout.card_w, 1.0],
-                color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.7),
+                color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.7 * drop_alpha),
             });
 
-            let mut draw_text = |text: &str, x0: f32, y0: f32, color: [f32; 4], bold: bool| {
+            let mut draw_text = |text: &str, x0: f32, y0: f32, mut color: [f32; 4], bold: bool| {
+                color[3] *= drop_alpha;
                 for (ci, c) in text.chars().enumerate() {
                     if let Some(g) = atlas.get_or_rasterize(GlyphKey {
                         ch: c,
@@ -1451,7 +1610,7 @@ impl Renderer {
                     self.ov_rect_buf.push(RectInstance {
                         pos: [layout.card_x + 4.0, row_y + 2.0],
                         size: [layout.card_w - 8.0, layout.row_h - 4.0],
-                        color: Rgb::new(0x33, 0x46, 0x7c).to_f32_rgba(0.95),
+                        color: Rgb::new(0x33, 0x46, 0x7c).to_f32_rgba(0.95 * drop_alpha),
                     });
                 }
 
@@ -1498,6 +1657,24 @@ impl Renderer {
                 Rgb::new(0x56, 0x5f, 0x89).to_f32_rgba(1.0),
                 false,
             );
+        }
+
+        // 8. Built-in subtle visual-bell pulse (`kine::clock::Timeline` + `Easing::EaseOutCubic`)
+        let bell = overlays.bell_intensity.clamp(0.0, 1.0);
+        if bell > 0.005 {
+            let win_h = self.surface_config.height as f32;
+            let border = 3.0_f32;
+            let accent = Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.55 * bell);
+            let tint = Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.06 * bell);
+            self.ov_rect_buf.push(RectInstance {
+                pos: [0.0, 0.0],
+                size: [win_w, win_h],
+                color: tint,
+            });
+            self.ov_rect_buf.push(RectInstance { pos: [0.0, 0.0], size: [win_w, border], color: accent });
+            self.ov_rect_buf.push(RectInstance { pos: [0.0, win_h - border], size: [win_w, border], color: accent });
+            self.ov_rect_buf.push(RectInstance { pos: [0.0, border], size: [border, (win_h - border * 2.0).max(0.0)], color: accent });
+            self.ov_rect_buf.push(RectInstance { pos: [win_w - border, border], size: [border, (win_h - border * 2.0).max(0.0)], color: accent });
         }
 
         // Flush glyph atlas clear (in 128-row strips to avoid 16 MiB temp spike) & new glyph uploads.
@@ -1592,6 +1769,7 @@ impl Renderer {
 
         self.bg_buf.upload(&self.device, &self.queue);
         self.fg_buf.upload(&self.device, &self.queue);
+        self.cursor_quad_buf.upload(&self.device, &self.queue);
         self.glyph_buf.upload(&self.device, &self.queue);
         self.ov_rect_buf.upload(&self.device, &self.queue);
         self.ov_glyph_buf.upload(&self.device, &self.queue);
@@ -1701,6 +1879,13 @@ impl Renderer {
 
             if let Some((slice, count)) = self.fg_buf.slice() {
                 pass.set_pipeline(&self.rect_pipeline);
+                pass.set_bind_group(0, &self.screen_bind_group, &[]);
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..6, 0..count);
+            }
+
+            if let Some((slice, count)) = self.cursor_quad_buf.slice() {
+                pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
                 pass.set_vertex_buffer(0, slice);
                 pass.draw(0..6, 0..count);
@@ -1858,6 +2043,24 @@ impl Renderer {
     }
 }
 
+/// Compose a user post-process fragment shader with `forn`'s `POST_PRELUDE` and all
+/// `kine::shaders::wgsl` helpers (`kine_simplex2d`, `kine_crt_collapse`, `kine_ember_mask`,
+/// `kine_shockwave`, `kine_cursor_smear`).
+pub fn compose_post_shader(src: &str) -> String {
+    if src.contains("fn vs_post") || src.contains("fn vs_main") {
+        src.to_string()
+    } else {
+        format!(
+            "{POST_PRELUDE}\n{}\n{}\n{}\n{}\n{}\n{src}",
+            kine::shaders::wgsl::SIMPLEX2D,
+            kine::shaders::wgsl::CRT_COLLAPSE,
+            kine::shaders::wgsl::EMBER_DISSOLVE,
+            kine::shaders::wgsl::SHOCKWAVE,
+            kine::shaders::wgsl::CURSOR_SMEAR,
+        )
+    }
+}
+
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -1889,5 +2092,23 @@ fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::park(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_post_shader_injects_prelude_and_kine_wgsl_helpers() {
+        let example = include_str!("../../examples/cursor-trail.wgsl");
+        let full = compose_post_shader(example);
+        assert!(full.contains("fn vs_post"));
+        assert!(full.contains("fn kine_simplex2d"));
+        assert!(full.contains("fn kine_crt_collapse"));
+        assert!(full.contains("fn kine_ember_mask"));
+        assert!(full.contains("fn kine_shockwave"));
+        assert!(full.contains("fn kine_cursor_smear"));
+        assert!(full.contains("fn fs_main"));
     }
 }

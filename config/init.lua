@@ -44,6 +44,18 @@ forn.selection = {
   copy_on_select = true, -- auto-copy selected text to clipboard on mouse release
 }
 
+forn.animations = {
+  enabled = true,
+  preset = "cursor", -- "smooth" | "snappy" | "jelly" | "gentle" | "cursor" | { stiffness = 500, damping = 40 }
+  overlay_ms = 140,  -- fade/slide duration for drop picker & HUD toasts (0 = instant)
+  bell_ms = 180,     -- subtle GPU visual-bell pulse duration (0 = off)
+  cursor = {
+    enabled = true,
+    smear = true,    -- velocity-stretched Neovide-style cursor quad
+    max_stretch = 3.5,
+  },
+}
+
 forn.scrollback = 10000
 
 forn.colors = {

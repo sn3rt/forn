@@ -639,6 +639,9 @@ fn build_forn_module(
     forn.set("stream", stream)?;
     forn.set("fs", fs_tbl)?;
     forn.set("selection", lua.create_table()?)?;
+    let anims = lua.create_table()?;
+    anims.set("cursor", lua.create_table()?)?;
+    forn.set("animations", anims)?;
     forn.set("_handlers", handlers)?;
     forn.set("_callbacks", callbacks)?;
 
@@ -1196,6 +1199,67 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
         cfg.selection.copy_on_select = cos;
     }
 
+    // `forn.animations = false | { enabled, preset, duration_ms, overlay_ms, bell_ms, cursor = { ... } }`
+    match forn.get::<Value>("animations").map_err(fmt_err)? {
+        Value::Nil => {}
+        Value::Boolean(b) => cfg.animations.enabled = b,
+        Value::Table(anim) => {
+            if let Some(en) = anim.get::<Option<bool>>("enabled").map_err(fmt_err)? {
+                cfg.animations.enabled = en;
+            }
+            if let Some(ms) = anim.get::<Option<u32>>("overlay_ms").map_err(fmt_err)? {
+                cfg.animations.overlay_ms = ms;
+            }
+            if let Some(ms) = anim.get::<Option<u32>>("bell_ms").map_err(fmt_err)? {
+                cfg.animations.bell_ms = ms;
+            }
+            if let Some(ms) = anim.get::<Option<u32>>("duration_ms").map_err(fmt_err)? {
+                cfg.animations.cursor.duration_ms = ms;
+            }
+            if let Some(p) = parse_spring_preset(anim.get::<Value>("preset").map_err(fmt_err)?)? {
+                cfg.animations.cursor.preset = p;
+            }
+            match anim.get::<Value>("cursor").map_err(fmt_err)? {
+                Value::Nil => {}
+                Value::Boolean(b) => cfg.animations.cursor.enabled = b,
+                Value::Table(cur) => {
+                    if let Some(en) = cur.get::<Option<bool>>("enabled").map_err(fmt_err)? {
+                        cfg.animations.cursor.enabled = en;
+                    }
+                    if let Some(p) =
+                        parse_spring_preset(cur.get::<Value>("preset").map_err(fmt_err)?)?
+                    {
+                        cfg.animations.cursor.preset = p;
+                    }
+                    if let Some(ms) = cur.get::<Option<u32>>("duration_ms").map_err(fmt_err)? {
+                        cfg.animations.cursor.duration_ms = ms;
+                    }
+                    if let Some(sm) = cur.get::<Option<bool>>("smear").map_err(fmt_err)? {
+                        cfg.animations.cursor.smear = sm;
+                    }
+                    if let Some(st) = cur.get::<Option<f32>>("max_stretch").map_err(fmt_err)? {
+                        cfg.animations.cursor.max_stretch = st.clamp(0.0, 20.0);
+                    }
+                    if let Some(vs) = cur.get::<Option<f32>>("velocity_scale").map_err(fmt_err)? {
+                        cfg.animations.cursor.velocity_scale = vs.clamp(0.0, 1.0);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "forn.animations.cursor expected table or boolean, got {}",
+                        other.type_name()
+                    ));
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "forn.animations expected table or boolean, got {}",
+                other.type_name()
+            ));
+        }
+    }
+
     // `forn.shell = { program = "/bin/zsh", args = { "-l" }, env = { FOO = "bar" }, working_directory = "..." }`
     if let Some(shell) = forn.get::<Option<Table>>("shell").map_err(fmt_err)? {
         if let Some(prog) = shell.get::<Option<String>>("program").map_err(fmt_err)? {
@@ -1297,6 +1361,40 @@ fn expand_tilde(path: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
+}
+
+fn parse_spring_preset(val: Value) -> Result<Option<kine::config::SpringPreset>, String> {
+    match val {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let name = s.to_str().map_err(fmt_err)?;
+            kine::config::SpringPreset::from_name(&name)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid spring preset '{name}' (expected smooth, snappy, jelly, gentle, or cursor)"
+                    )
+                })
+        }
+        Value::Table(tbl) => {
+            let stiffness = tbl
+                .get::<Option<f64>>("stiffness")
+                .map_err(fmt_err)?
+                .ok_or_else(|| "custom spring preset requires 'stiffness'".to_string())?;
+            let damping = tbl
+                .get::<Option<f64>>("damping")
+                .map_err(fmt_err)?
+                .ok_or_else(|| "custom spring preset requires 'damping'".to_string())?;
+            Ok(Some(kine::config::SpringPreset::Custom {
+                stiffness: stiffness.max(1.0),
+                damping: damping.max(0.0),
+            }))
+        }
+        other => Err(format!(
+            "invalid spring preset (expected string or {{ stiffness, damping }}, got {})",
+            other.type_name()
+        )),
+    }
 }
 
 fn parse_action_table(tbl: &Table) -> Result<Action, String> {
@@ -1650,6 +1748,65 @@ end)
         .unwrap();
         let (_, cfg2) = LuaHost::load(Some(&init2), true).unwrap();
         assert!(!cfg2.selection.copy_on_select);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn animations_config_defaults_and_lua_overrides() {
+        let (_, default_cfg) = LuaHost::load(None, true).unwrap();
+        assert!(default_cfg.animations.enabled);
+        assert!(default_cfg.animations.cursor.enabled);
+        assert!(default_cfg.animations.cursor.smear);
+        assert_eq!(default_cfg.animations.cursor.preset, kine::config::SpringPreset::Cursor);
+        assert_eq!(default_cfg.animations.cursor.duration_ms, 140);
+        assert_eq!(default_cfg.animations.overlay_ms, 140);
+        assert_eq!(default_cfg.animations.bell_ms, 180);
+
+        let tmp = std::env::temp_dir().join(format!("forn-anim-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let init_off = tmp.join("off.lua");
+        fs::write(&init_off, "local forn = require('forn')\nforn.animations = false\n").unwrap();
+        let (_, cfg_off) = LuaHost::load(Some(&init_off), true).unwrap();
+        assert!(!cfg_off.animations.enabled);
+
+        let init_named = tmp.join("named.lua");
+        fs::write(
+            &init_named,
+            "local forn = require('forn')\n\
+             forn.animations.overlay_ms = 200\n\
+             forn.animations.bell_ms = 0\n\
+             forn.animations.cursor.preset = 'jelly'\n\
+             forn.animations.cursor.smear = false\n\
+             forn.animations.cursor.max_stretch = 4.5\n",
+        )
+        .unwrap();
+        let (_, cfg_named) = LuaHost::load(Some(&init_named), true).unwrap();
+        assert!(cfg_named.animations.enabled);
+        assert_eq!(cfg_named.animations.overlay_ms, 200);
+        assert_eq!(cfg_named.animations.bell_ms, 0);
+        assert_eq!(cfg_named.animations.cursor.preset, kine::config::SpringPreset::Jelly);
+        assert!(!cfg_named.animations.cursor.smear);
+        assert!((cfg_named.animations.cursor.max_stretch - 4.5).abs() < 1e-6);
+
+        let init_custom = tmp.join("custom.lua");
+        fs::write(
+            &init_custom,
+            "local forn = require('forn')\n\
+             forn.animations = { cursor = { preset = { stiffness = 320, damping = 24 }, duration_ms = 120 } }\n",
+        )
+        .unwrap();
+        let (_, cfg_custom) = LuaHost::load(Some(&init_custom), true).unwrap();
+        assert_eq!(
+            cfg_custom.animations.cursor.preset,
+            kine::config::SpringPreset::Custom {
+                stiffness: 320.0,
+                damping: 24.0,
+            }
+        );
+        assert_eq!(cfg_custom.animations.cursor.duration_ms, 120);
 
         let _ = fs::remove_dir_all(&tmp);
     }

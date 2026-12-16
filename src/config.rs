@@ -411,11 +411,69 @@ impl Default for SelectionConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct CursorAnimConfig {
+    pub enabled: bool,
+    pub preset: kine::config::SpringPreset,
+    pub duration_ms: u32,
+    pub smear: bool,
+    pub max_stretch: f32,
+    pub velocity_scale: f32,
+}
+
+impl Default for CursorAnimConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: kine::config::SpringPreset::Cursor,
+            duration_ms: 140,
+            smear: true,
+            max_stretch: 3.5,
+            velocity_scale: 0.014,
+        }
+    }
+}
+
+impl CursorAnimConfig {
+    pub fn spring_params(&self) -> kine::spring::SpringParams {
+        self.preset.to_params(self.duration_ms)
+    }
+
+    pub fn trail(&self) -> kine::effects::cursor::CursorTrail {
+        kine::effects::cursor::CursorTrail {
+            max_stretch: self.max_stretch.max(0.0),
+            velocity_scale: self.velocity_scale.max(0.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimationConfig {
+    pub enabled: bool,
+    pub cursor: CursorAnimConfig,
+    /// Fade/slide duration (ms) for GPU overlays (drop picker, HUD toasts). `0` = instant.
+    pub overlay_ms: u32,
+    /// Subtle GPU visual-bell edge/tint pulse duration (ms). `0` = disabled.
+    pub bell_ms: u32,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cursor: CursorAnimConfig::default(),
+            overlay_ms: 140,
+            bell_ms: 180,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub font: FontConfig,
     pub colors: ColorConfig,
     pub cursor: CursorConfig,
     pub selection: SelectionConfig,
+    pub animations: AnimationConfig,
     pub window: WindowConfig,
     pub shell: ShellConfig,
     pub ipc: IpcConfig,
@@ -455,6 +513,7 @@ impl Default for Config {
             colors: ColorConfig::default(),
             cursor: CursorConfig::default(),
             selection: SelectionConfig::default(),
+            animations: AnimationConfig::default(),
             window: WindowConfig::default(),
             shell: ShellConfig::default(),
             ipc: IpcConfig::default(),

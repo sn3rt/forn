@@ -85,6 +85,10 @@ impl DropPicker {
 
     pub fn cancel(&mut self) {
         self.active = false;
+    }
+
+    /// Drop cached paths once any fade-out animation has completed.
+    pub fn clear_paths(&mut self) {
         self.paths.clear();
         self.selected = 0;
     }
@@ -139,9 +143,8 @@ impl DropPicker {
         if !self.active || self.paths.is_empty() {
             return None;
         }
-        let paths = std::mem::take(&mut self.paths);
+        let paths = self.paths.clone();
         self.active = false;
-        self.selected = 0;
 
         let count = paths.len();
         let escaped_list = paths

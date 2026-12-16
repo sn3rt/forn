@@ -11,6 +11,7 @@ use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
+use kine::clock::{Dir, Easing, Timeline};
 use libghostty_vt::{key as vt_key, mouse as vt_mouse};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
@@ -74,6 +75,60 @@ enum PointerDrag {
     Selecting,
     /// Mouse press forwarded to the PTY multiplexer/TUI; Motion sends `Some(btn)` for real SGR Drag.
     Forwarded(vt_mouse::Button),
+}
+
+struct ToastState {
+    msg: String,
+    shown_at: Instant,
+    fade_ms: u32,
+    fade_in: Timeline,
+    fade_out: Timeline,
+    fade_in_settled: bool,
+}
+
+impl ToastState {
+    fn new(msg: String, now: Instant, overlay_ms: u32, enabled: bool) -> Self {
+        let fade_ms = if enabled { overlay_ms.min(400) } else { 0 };
+        let fade_dur = Duration::from_millis(u64::from(fade_ms));
+        let fade_in = Timeline::start(Dir::In, fade_ms, now);
+        let fade_out_at = now + TOAST_DURATION.saturating_sub(fade_dur);
+        let fade_out = Timeline::start(Dir::Out, fade_ms, fade_out_at);
+        Self {
+            msg,
+            shown_at: now,
+            fade_ms,
+            fade_in,
+            fade_out,
+            fade_in_settled: fade_ms == 0,
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.shown_at) >= TOAST_DURATION
+    }
+
+    fn is_animating(&self, now: Instant) -> bool {
+        self.fade_ms > 0
+            && (!self.fade_in.is_finished(now)
+                || !self.fade_in_settled
+                || (now >= self.fade_out.start && !self.fade_out.is_finished(now)))
+    }
+
+    fn alpha(&self, now: Instant) -> f32 {
+        if self.is_expired(now) {
+            return 0.0;
+        }
+        if self.fade_ms == 0 {
+            return 1.0;
+        }
+        if !self.fade_in.is_finished(now) {
+            Easing::EaseOutCubic.eval(self.fade_in.progress_f64(now)) as f32
+        } else if now >= self.fade_out.start {
+            (1.0 - Easing::EaseOutQuad.eval(self.fade_out.progress_f64(now))) as f32
+        } else {
+            1.0
+        }
+    }
 }
 
 enum ShellSurface {
@@ -353,10 +408,12 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         click_count: 0,
         start_time,
         last_bell_time: None,
+        bell_timeline: None,
         sync_output_since: None,
         progress: None,
         hint_mode: HintMode::default(),
         drop_picker: DropPicker::default(),
+        drop_picker_timeline: None,
         search_input: String::new(),
         toast: None,
         frame_data: FrameData::default(),
@@ -384,7 +441,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         }
         state.flush_pty_writes();
         state.process_live_commands();
-        state.maybe_expire_toast();
+        state.tick_timelines();
         state.maybe_render();
     }
 
@@ -450,12 +507,14 @@ struct AppState {
     click_count: u8,
     start_time: Instant,
     last_bell_time: Option<Instant>,
+    bell_timeline: Option<Timeline>,
     sync_output_since: Option<Instant>,
     progress: Option<ProgressInfo>,
     hint_mode: HintMode,
     drop_picker: DropPicker,
+    drop_picker_timeline: Option<Timeline>,
     search_input: String,
-    toast: Option<(String, Instant)>,
+    toast: Option<ToastState>,
     frame_data: FrameData,
     config: Config,
     lua_host: LuaHost,
@@ -468,20 +527,102 @@ struct AppState {
 
 impl AppState {
     fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        let now = Instant::now();
+        self.toast = Some(ToastState::new(
+            msg.into(),
+            now,
+            self.config.animations.overlay_ms,
+            self.config.animations.enabled,
+        ));
         self.term.borrow_mut().mark_dirty();
     }
 
-    fn maybe_expire_toast(&mut self) {
-        if let Some((_, ts)) = &self.toast
-            && ts.elapsed() >= TOAST_DURATION
+    fn start_drop_picker_timeline(&mut self, dir: Dir) {
+        let overlay_ms = if self.config.animations.enabled {
+            self.config.animations.overlay_ms
+        } else {
+            0
+        };
+        if overlay_ms == 0 {
+            self.drop_picker_timeline = None;
+            if dir == Dir::Out {
+                self.drop_picker.clear_paths();
+            }
+            return;
+        }
+        let now = Instant::now();
+        self.drop_picker_timeline = Some(Timeline::begin(
+            dir,
+            overlay_ms,
+            self.drop_picker_timeline,
+            now,
+        ));
+    }
+
+    fn drop_picker_progress(&self, now: Instant) -> f32 {
+        if let Some(tl) = self.drop_picker_timeline {
+            let vis = 1.0 - f64::from(tl.t_out(now));
+            match tl.dir {
+                Dir::In => Easing::EaseOutCubic.eval(vis) as f32,
+                Dir::Out => (1.0 - Easing::EaseOutQuad.eval(1.0 - vis)) as f32,
+            }
+        } else if self.drop_picker.active {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn bell_intensity(&self, now: Instant) -> f32 {
+        if !self.config.animations.enabled {
+            return 0.0;
+        }
+        let Some(tl) = self.bell_timeline else {
+            return 0.0;
+        };
+        if tl.is_finished(now) {
+            return 0.0;
+        }
+        (1.0 - Easing::EaseOutCubic.eval(f64::from(tl.t_out(now)))) as f32
+    }
+
+    /// Retire completed `kine` timelines and trigger one final crisp settled frame.
+    fn tick_timelines(&mut self) {
+        let now = Instant::now();
+        let mut dirty = false;
+
+        if let Some(ref mut toast) = self.toast {
+            if toast.is_expired(now) {
+                self.toast = None;
+                dirty = true;
+            } else if !toast.fade_in_settled && toast.fade_in.is_finished(now) {
+                toast.fade_in_settled = true;
+                dirty = true;
+            }
+        }
+        if let Some(tl) = self.bell_timeline
+            && tl.is_finished(now)
         {
-            self.toast = None;
+            self.bell_timeline = None;
+            dirty = true;
+        }
+        if let Some(tl) = self.drop_picker_timeline
+            && tl.is_finished(now)
+        {
+            let dir = tl.dir;
+            self.drop_picker_timeline = None;
+            if dir == Dir::Out {
+                self.drop_picker.clear_paths();
+            }
+            dirty = true;
+        }
+
+        if dirty {
             self.term.borrow_mut().mark_dirty();
         }
     }
 
-    fn needs_animation_tick(&self) -> bool {
+    fn needs_animation_tick(&self, now: Instant) -> bool {
         if matches!(
             self.progress,
             Some(ProgressInfo {
@@ -491,16 +632,21 @@ impl AppState {
         ) {
             return true;
         }
-        if self.renderer.has_post_shader() {
-            if let Some(t) = self.last_bell_time
-                && t.elapsed() < Duration::from_millis(250)
-            {
-                return true;
-            }
-            let now_secs = self.start_time.elapsed().as_secs_f32();
-            if self.renderer.post_animation_active(now_secs) {
-                return true;
-            }
+        let now_secs = now.saturating_duration_since(self.start_time).as_secs_f32();
+        if self.renderer.has_active_animations(now, now_secs) {
+            return true;
+        }
+        if self.bell_timeline.is_some() || self.drop_picker_timeline.is_some() {
+            return true;
+        }
+        if self.toast.as_ref().is_some_and(|t| t.is_animating(now)) {
+            return true;
+        }
+        if self.renderer.has_post_shader()
+            && let Some(t) = self.last_bell_time
+            && now.saturating_duration_since(t) < Duration::from_millis(250)
+        {
+            return true;
         }
         false
     }
@@ -517,11 +663,17 @@ impl AppState {
         {
             return Some(Duration::from_millis(8));
         }
-        if self.needs_animation_tick() {
+        let now = Instant::now();
+        if self.needs_animation_tick(now) {
             return Some(Duration::from_millis(16));
         }
-        if let Some((_, ts)) = &self.toast {
-            let rem = TOAST_DURATION.saturating_sub(ts.elapsed());
+        if let Some(ref toast) = self.toast {
+            let wake_at = if toast.fade_ms > 0 && now < toast.fade_out.start {
+                toast.fade_out.start
+            } else {
+                toast.shown_at + TOAST_DURATION
+            };
+            let rem = wake_at.saturating_duration_since(now);
             return Some(rem.max(Duration::from_millis(1)));
         }
         None
@@ -597,8 +749,17 @@ impl AppState {
                     self.lua_host.update_live_snapshot(|s| s.cwd = pwd);
                 }
                 TermEffect::Bell => {
-                    self.last_bell_time = Some(Instant::now());
+                    let now = Instant::now();
+                    self.last_bell_time = Some(now);
                     self.lua_host.fire_bell();
+                    if self.config.animations.enabled && self.config.animations.bell_ms > 0 {
+                        self.bell_timeline = Some(Timeline::start(
+                            Dir::Out,
+                            self.config.animations.bell_ms,
+                            now,
+                        ));
+                        self.term.borrow_mut().mark_dirty();
+                    }
                     if !self.focused {
                         self.show_toast("Bell");
                     } else if self.renderer.has_post_shader() {
@@ -710,6 +871,7 @@ impl AppState {
         }
 
         let (phys_w, phys_h) = self.renderer.resize(phys_w, phys_h);
+        self.renderer.reset_cursor_spring();
 
         let usable_w = phys_w.saturating_sub(pad_x * 2);
         let usable_h = phys_h.saturating_sub(pad_y * 2);
@@ -736,7 +898,7 @@ impl AppState {
         }
     }
 
-    fn build_hud_pills(&self) -> Vec<String> {
+    fn build_hud_pills(&self, now: Instant) -> Vec<(String, f32)> {
         let mut pills = Vec::new();
         if let Some(summary) = self.term.borrow().search_summary() {
             let counter = if summary.total_matches == 0 {
@@ -745,22 +907,26 @@ impl AppState {
                 let cur = summary.selected_index.map(|i| i + 1).unwrap_or(0);
                 format!("{cur}/{}", summary.total_matches)
             };
-            pills.push(format!("Find: {}  [{counter}]", summary.query));
+            pills.push((format!("Find: {}  [{counter}]", summary.query), 1.0));
         }
         if self.hint_mode.active {
-            pills.push(format!(
-                "Hints ({}) — type label or Esc",
-                self.hint_mode.visible_hints().len()
+            pills.push((
+                format!(
+                    "Hints ({}) — type label or Esc",
+                    self.hint_mode.visible_hints().len()
+                ),
+                1.0,
             ));
         }
         let scrolled = self.term.borrow().scroll_offset_lines();
         if scrolled > 0 {
-            pills.push(format!("[-{scrolled} lines]"));
+            pills.push((format!("[-{scrolled} lines]"), 1.0));
         }
-        if let Some((ref msg, ts)) = self.toast
-            && ts.elapsed() < TOAST_DURATION
-        {
-            pills.push(msg.clone());
+        if let Some(ref toast) = self.toast {
+            let alpha = toast.alpha(now);
+            if alpha > 0.005 {
+                pills.push((toast.msg.clone(), alpha));
+            }
         }
         pills
     }
@@ -781,7 +947,8 @@ impl AppState {
             self.sync_output_since = None;
         }
 
-        if self.needs_animation_tick() {
+        let now = Instant::now();
+        if self.needs_animation_tick(now) {
             self.term.borrow_mut().mark_dirty();
         }
         let dirty = match self
@@ -796,16 +963,20 @@ impl AppState {
             return;
         }
 
-        let hud_pills = self.build_hud_pills();
+        let hud_pills = self.build_hud_pills(now);
         let visible_hints = self.hint_mode.visible_hints();
-        let time_secs = self.start_time.elapsed().as_secs_f32();
+        let time_secs = now.saturating_duration_since(self.start_time).as_secs_f32();
         let bell_age_secs = self
             .last_bell_time
-            .map(|t| t.elapsed().as_secs_f32())
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
             .unwrap_or(100.0);
+        let drop_picker_progress = self.drop_picker_progress(now);
+        let bell_intensity = self.bell_intensity(now);
 
         let (pad_x, pad_y) = self.scaled_padding();
         let overlays = FrameOverlays {
+            now,
+            animations: &self.config.animations,
             pad_x: pad_x as f32,
             pad_y: pad_y as f32,
             opacity: self.config.window.opacity,
@@ -813,7 +984,10 @@ impl AppState {
             hints: &visible_hints,
             hint_typed_len: self.hint_mode.typed.len(),
             hud_pills: &hud_pills,
-            drop_picker: self.drop_picker.active.then_some(&self.drop_picker),
+            drop_picker: (self.drop_picker.active || drop_picker_progress > 0.005)
+                .then_some(&self.drop_picker),
+            drop_picker_progress,
+            bell_intensity,
             time_secs,
             bell_age_secs,
         };
@@ -962,6 +1136,7 @@ impl AppState {
                                 self.hint_mode.cancel();
                                 self.term.borrow_mut().search_close();
                                 self.drop_picker.open(paths);
+                                self.start_drop_picker_timeline(Dir::In);
                                 self.term.borrow_mut().mark_dirty();
                                 self.update_cursor(false);
                             } else {
@@ -985,6 +1160,7 @@ impl AppState {
     }
 
     fn execute_drop(&mut self, exec: DropExecution) {
+        self.start_drop_picker_timeline(Dir::Out);
         match exec {
             DropExecution::Paste { payload, count } => {
                 let encoded = self.term.borrow().encode_paste(&payload);
@@ -1004,6 +1180,7 @@ impl AppState {
         match event.keysym {
             Keysym::Escape => {
                 self.drop_picker.cancel();
+                self.start_drop_picker_timeline(Dir::Out);
                 self.term.borrow_mut().mark_dirty();
                 self.update_cursor(false);
             }
@@ -1704,6 +1881,7 @@ impl PointerHandler for AppState {
                                 }
                                 DropPickerHit::Outside => {
                                     self.drop_picker.cancel();
+                                    self.start_drop_picker_timeline(Dir::Out);
                                     self.term.borrow_mut().mark_dirty();
                                     self.update_cursor(false);
                                 }

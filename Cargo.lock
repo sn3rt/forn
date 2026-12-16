@@ -320,6 +320,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "fontdb",
+ "kine",
  "libc",
  "libghostty-vt",
  "mlua",
@@ -445,6 +446,11 @@ dependencies = [
  "futures-util",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "kine"
+version = "0.1.1"
+source = "git+https://github.com/sn3rt/kine?tag=v0.1.1#35710b563d80bb64ccbbeab6e28dfb5fa5836edb"
 
 [[package]]
 name = "libc"

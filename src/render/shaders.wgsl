@@ -70,6 +70,34 @@ fn fs_rect(in: RectOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb * in.color.a, in.color.a);
 }
 
+// ------------------------------------------------ Arbitrary 4-Corner Quads
+// Used for `kine::effects::cursor::CursorQuad` velocity-stretched cursor smear.
+
+struct QuadInstance {
+    @location(0) tl: vec2<f32>,
+    @location(1) tr: vec2<f32>,
+    @location(2) br: vec2<f32>,
+    @location(3) bl: vec2<f32>,
+    @location(4) color: vec4<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32, inst: QuadInstance) -> RectOut {
+    var pt: vec2<f32>;
+    switch vid {
+        case 0u: { pt = inst.tl; }
+        case 1u: { pt = inst.tr; }
+        case 2u: { pt = inst.bl; }
+        case 3u: { pt = inst.tr; }
+        case 4u: { pt = inst.br; }
+        default: { pt = inst.bl; }
+    }
+    var out: RectOut;
+    out.pos = to_ndc(pt);
+    out.color = inst.color;
+    return out;
+}
+
 // --------------------------------------------------------------------- Glyphs
 
 struct GlyphInstance {
