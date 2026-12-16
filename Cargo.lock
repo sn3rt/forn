@@ -449,8 +449,8 @@ dependencies = [
 
 [[package]]
 name = "kine"
-version = "0.1.1"
-source = "git+https://github.com/sn3rt/kine?tag=v0.1.1#35710b563d80bb64ccbbeab6e28dfb5fa5836edb"
+version = "0.1.2"
+source = "git+https://github.com/sn3rt/kine?tag=v0.1.2#66e521201de80959ef277aa4ad25741d60ba7199"
 
 [[package]]
 name = "libc"

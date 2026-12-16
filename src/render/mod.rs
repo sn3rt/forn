@@ -2045,16 +2045,17 @@ impl Renderer {
 
 /// Compose a user post-process fragment shader with `forn`'s `POST_PRELUDE` and all
 /// `kine::shaders::wgsl` helpers (`kine_simplex2d`, `kine_crt_collapse`, `kine_ember_mask`,
-/// `kine_shockwave`, `kine_cursor_smear`).
+/// `kine_ember_ramp`, `kine_shockwave`, `kine_cursor_smear`).
 pub fn compose_post_shader(src: &str) -> String {
     if src.contains("fn vs_post") || src.contains("fn vs_main") {
         src.to_string()
     } else {
         format!(
-            "{POST_PRELUDE}\n{}\n{}\n{}\n{}\n{}\n{src}",
+            "{POST_PRELUDE}\n{}\n{}\n{}\n{}\n{}\n{}\n{src}",
             kine::shaders::wgsl::SIMPLEX2D,
             kine::shaders::wgsl::CRT_COLLAPSE,
             kine::shaders::wgsl::EMBER_DISSOLVE,
+            kine::shaders::wgsl::EMBER_RAMP,
             kine::shaders::wgsl::SHOCKWAVE,
             kine::shaders::wgsl::CURSOR_SMEAR,
         )
@@ -2107,6 +2108,7 @@ mod tests {
         assert!(full.contains("fn kine_simplex2d"));
         assert!(full.contains("fn kine_crt_collapse"));
         assert!(full.contains("fn kine_ember_mask"));
+        assert!(full.contains("fn kine_ember_ramp"));
         assert!(full.contains("fn kine_shockwave"));
         assert!(full.contains("fn kine_cursor_smear"));
         assert!(full.contains("fn fs_main"));
