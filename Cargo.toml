@@ -10,7 +10,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 calloop = { version = "0.14", features = ["signals"] }
 calloop-wayland-source = "0.4"
 fontdb = "0.24"
-kine = { git = "https://github.com/sn3rt/kine", tag = "v0.1.2", default-features = false, features = ["shaders"] }
+kine = { git = "https://github.com/sn3rt/kine", tag = "v0.2.0", default-features = false, features = ["shaders"] }
 libc = "0.2"
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", features = ["kitty-graphics", "png"] }
 mlua = { version = "0.12", features = ["lua54", "vendored"] }

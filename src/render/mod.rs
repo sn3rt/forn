@@ -2107,9 +2107,12 @@ mod tests {
         assert!(full.contains("fn vs_post"));
         assert!(full.contains("fn kine_simplex2d"));
         assert!(full.contains("fn kine_crt_collapse"));
+        assert!(full.contains("fn kine_crt_collapse_params"));
+        assert!(full.contains("fn kine_ember("));
         assert!(full.contains("fn kine_ember_mask"));
         assert!(full.contains("fn kine_ember_ramp"));
         assert!(full.contains("fn kine_shockwave"));
+        assert!(full.contains("fn kine_shockwave_params"));
         assert!(full.contains("fn kine_cursor_smear"));
         assert!(full.contains("fn fs_main"));
     }
