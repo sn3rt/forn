@@ -331,8 +331,67 @@ pub enum Action {
     CopyLastOutput,
     OpenScrollback,
     HintMode,
+    ToggleHelp,
     SendText(String),
     LuaCallback(String),
+}
+
+impl Action {
+    /// Human-readable description shown in the interactive Help overlay.
+    pub fn label(&self) -> String {
+        match self {
+            Self::HintMode => "Hint mode (URLs, paths, git SHAs)".to_string(),
+            Self::Search => "Search scrollback".to_string(),
+            Self::CopyLastOutput => "Copy last command output".to_string(),
+            Self::OpenScrollback => "Open scrollback in $EDITOR".to_string(),
+            Self::JumpPrevPrompt => "Jump to previous prompt".to_string(),
+            Self::JumpNextPrompt => "Jump to next prompt".to_string(),
+            Self::ScrollPageUp => "Scroll page up".to_string(),
+            Self::ScrollPageDown => "Scroll page down".to_string(),
+            Self::ScrollBottom => "Scroll to bottom".to_string(),
+            Self::ScrollLines(n) if *n < 0 => format!("Scroll up {} line(s)", n.unsigned_abs()),
+            Self::ScrollLines(n) => format!("Scroll down {n} line(s)"),
+            Self::Copy => "Copy selection".to_string(),
+            Self::Paste => "Paste clipboard".to_string(),
+            Self::FontSizeDelta(d) if *d > 0.0 => "Increase font size".to_string(),
+            Self::FontSizeDelta(_) => "Decrease font size".to_string(),
+            Self::FontSizeReset => "Reset font size".to_string(),
+            Self::ReloadConfig => "Reload Lua config".to_string(),
+            Self::ToggleHelp => "Toggle shortcuts help".to_string(),
+            Self::Quit => "Quit forn".to_string(),
+            Self::SendText(t) => {
+                let preview: String = t.chars().take(18).collect();
+                format!("Send text: {preview:?}")
+            }
+            Self::LuaCallback(_) => "Custom Lua callback".to_string(),
+        }
+    }
+
+    /// Grouping/ordering key for the Help overlay.
+    pub fn sort_order(&self) -> u8 {
+        match self {
+            Self::HintMode => 1,
+            Self::Search => 2,
+            Self::CopyLastOutput => 3,
+            Self::OpenScrollback => 4,
+            Self::JumpPrevPrompt => 5,
+            Self::JumpNextPrompt => 6,
+            Self::ScrollPageUp => 7,
+            Self::ScrollPageDown => 8,
+            Self::ScrollBottom => 9,
+            Self::ScrollLines(_) => 10,
+            Self::Copy => 20,
+            Self::Paste => 21,
+            Self::FontSizeDelta(d) if *d > 0.0 => 30,
+            Self::FontSizeDelta(_) => 31,
+            Self::FontSizeReset => 32,
+            Self::ReloadConfig => 40,
+            Self::ToggleHelp => 41,
+            Self::Quit => 42,
+            Self::SendText(_) => 50,
+            Self::LuaCallback(_) => 51,
+        }
+    }
 }
 
 /// Canonical modifier flags for keybinding lookup.
@@ -379,10 +438,56 @@ impl KeyCombo {
         let key = key.ok_or_else(|| format!("invalid key combo '{spec}': missing key"))?;
         Ok(Self { mods, key })
     }
+
+    /// Pretty-printed shortcut label for the Help overlay (e.g. `"Ctrl+Shift+G"`).
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if self.mods.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.mods.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.mods.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.mods.super_key {
+            parts.push("Super".to_string());
+        }
+        let key_str = match self.key.as_str() {
+            "question" => "?".to_string(),
+            "slash" => "/".to_string(),
+            "plus" => "+".to_string(),
+            "equal" => "=".to_string(),
+            "minus" => "-".to_string(),
+            "pageup" => "PgUp".to_string(),
+            "pagedown" => "PgDn".to_string(),
+            "up" => "Up".to_string(),
+            "down" => "Down".to_string(),
+            "left" => "Left".to_string(),
+            "right" => "Right".to_string(),
+            "enter" => "Enter".to_string(),
+            "escape" => "Esc".to_string(),
+            "space" => "Space".to_string(),
+            "backspace" => "Bksp".to_string(),
+            k if k.len() == 1 => k.to_ascii_uppercase(),
+            k => {
+                let mut chs = k.chars();
+                match chs.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+                    None => String::new(),
+                }
+            }
+        };
+        parts.push(key_str);
+        parts.join("+")
+    }
 }
 
 pub fn normalize_key_name(name: &str) -> String {
     match name.to_ascii_lowercase().as_str() {
+        "?" | "question" => "question".to_string(),
+        "/" | "slash" => "slash".to_string(),
         "+" | "plus" => "plus".to_string(),
         "=" | "equal" => "equal".to_string(),
         "-" | "minus" => "minus".to_string(),
@@ -501,6 +606,8 @@ impl Default for Config {
             ("ctrl+shift+g", Action::CopyLastOutput),
             ("ctrl+shift+e", Action::OpenScrollback),
             ("ctrl+shift+h", Action::HintMode),
+            ("ctrl+shift+question", Action::ToggleHelp),
+            ("ctrl+shift+slash", Action::ToggleHelp),
         ];
         for (spec, action) in defaults {
             if let Ok(combo) = KeyCombo::parse(spec) {
@@ -545,5 +652,11 @@ mod tests {
         let p = KeyCombo::parse("shift+page_up").unwrap();
         assert!(p.mods.shift);
         assert_eq!(p.key, "pageup");
+        assert_eq!(p.display(), "Shift+PgUp");
+
+        let q = KeyCombo::parse("ctrl+shift+?").unwrap();
+        assert!(q.mods.ctrl && q.mods.shift);
+        assert_eq!(q.key, "question");
+        assert_eq!(q.display(), "Ctrl+Shift+?");
     }
 }

@@ -101,6 +101,7 @@ forn.keys["ctrl+shift+down"] = forn.action.jump_next_prompt()
 forn.keys["ctrl+shift+g"] = forn.action.copy_last_output()
 forn.keys["ctrl+shift+e"] = forn.action.open_scrollback()
 forn.keys["ctrl+shift+h"] = forn.action.hint_mode()
+forn.keys["ctrl+shift+?"] = forn.action.help()
 
 -- Custom Lua keybinding using `forn.live` (the same surface future remote
 -- socket clients will call into):

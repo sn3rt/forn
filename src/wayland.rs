@@ -50,12 +50,15 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 use crate::config::{Action, Config, DropPickerMode, KeyCombo, KeyMods, LayerAnchor};
 use crate::font::FontAtlas;
-use crate::hints::{self, DropExecution, DropPicker, HintKind, HintMode};
+use crate::hints::{self, DropExecution, DropPicker, HelpOverlay, HintKind, HintMode};
 use crate::ipc::IpcServer;
 use crate::lua::{KeyHookResult, LiveCommand, LuaHost};
 use crate::portal;
 use crate::pty::Pty;
-use crate::render::{DropPickerHit, FrameOverlays, Renderer, drop_picker_hit_test};
+use crate::render::{
+    DropPickerHit, FrameOverlays, Renderer, drop_picker_hit_test, help_overlay_hit_test,
+    help_overlay_max_visible,
+};
 use crate::term::{FrameData, MouseInput, ProgressInfo, ProgressKind, Term, TermEffect};
 
 const DOUBLE_CLICK_MS: u128 = 350;
@@ -415,6 +418,8 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         hint_mode: HintMode::default(),
         drop_picker: DropPicker::default(),
         drop_picker_timeline: None,
+        help_overlay: HelpOverlay::default(),
+        help_overlay_timeline: None,
         search_input: String::new(),
         toast: None,
         frame_data: FrameData::default(),
@@ -516,6 +521,8 @@ struct AppState {
     hint_mode: HintMode,
     drop_picker: DropPicker,
     drop_picker_timeline: Option<Timeline>,
+    help_overlay: HelpOverlay,
+    help_overlay_timeline: Option<Timeline>,
     search_input: String,
     toast: Option<ToastState>,
     frame_data: FrameData,
@@ -576,6 +583,72 @@ impl AppState {
         }
     }
 
+    fn start_help_timeline(&mut self, dir: Dir) {
+        let overlay_ms = if self.config.animations.enabled {
+            self.config.animations.overlay_ms
+        } else {
+            0
+        };
+        if overlay_ms == 0 {
+            self.help_overlay_timeline = None;
+            if dir == Dir::Out {
+                self.help_overlay.clear_entries();
+            }
+            return;
+        }
+        let now = Instant::now();
+        self.help_overlay_timeline = Some(Timeline::begin(
+            dir,
+            overlay_ms,
+            self.help_overlay_timeline,
+            now,
+        ));
+    }
+
+    fn help_overlay_progress(&self, now: Instant) -> f32 {
+        if let Some(tl) = self.help_overlay_timeline {
+            let vis = 1.0 - f64::from(tl.t_out(now));
+            match tl.dir {
+                Dir::In => Easing::EaseOutCubic.eval(vis) as f32,
+                Dir::Out => (1.0 - Easing::EaseOutQuad.eval(1.0 - vis)) as f32,
+            }
+        } else if self.help_overlay.active {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn help_max_visible(&self) -> usize {
+        let (phys_w, phys_h) = self.physical_size();
+        let m = self.atlas.metrics();
+        help_overlay_max_visible(phys_w, phys_h, m.width, m.height)
+    }
+
+    fn close_help(&mut self) {
+        self.help_overlay.close();
+        self.start_help_timeline(Dir::Out);
+        self.term.borrow_mut().mark_dirty();
+        self.update_cursor(false);
+    }
+
+    fn toggle_help(&mut self) {
+        if self.help_overlay.active {
+            self.close_help();
+            return;
+        }
+        self.hint_mode.cancel();
+        self.term.borrow_mut().search_close();
+        if self.drop_picker.active {
+            self.drop_picker.cancel();
+            self.start_drop_picker_timeline(Dir::Out);
+        }
+        self.help_overlay.open(&self.config.keys);
+        self.start_help_timeline(Dir::In);
+        self.term.borrow_mut().mark_dirty();
+        self.update_cursor(false);
+    }
+
     fn bell_intensity(&self, now: Instant) -> f32 {
         if !self.config.animations.enabled {
             return 0.0;
@@ -619,6 +692,16 @@ impl AppState {
             }
             dirty = true;
         }
+        if let Some(tl) = self.help_overlay_timeline
+            && tl.is_finished(now)
+        {
+            let dir = tl.dir;
+            self.help_overlay_timeline = None;
+            if dir == Dir::Out {
+                self.help_overlay.clear_entries();
+            }
+            dirty = true;
+        }
 
         if dirty {
             self.term.borrow_mut().mark_dirty();
@@ -639,7 +722,10 @@ impl AppState {
         if self.renderer.has_active_animations(now, now_secs) {
             return true;
         }
-        if self.bell_timeline.is_some() || self.drop_picker_timeline.is_some() {
+        if self.bell_timeline.is_some()
+            || self.drop_picker_timeline.is_some()
+            || self.help_overlay_timeline.is_some()
+        {
             return true;
         }
         if self.toast.as_ref().is_some_and(|t| t.is_animating(now)) {
@@ -1046,6 +1132,7 @@ impl AppState {
             .map(|t| now.saturating_duration_since(t).as_secs_f32())
             .unwrap_or(100.0);
         let drop_picker_progress = self.drop_picker_progress(now);
+        let help_overlay_progress = self.help_overlay_progress(now);
         let bell_intensity = self.bell_intensity(now);
 
         let (pad_x, pad_y) = self.scaled_padding();
@@ -1062,6 +1149,9 @@ impl AppState {
             drop_picker: (self.drop_picker.active || drop_picker_progress > 0.005)
                 .then_some(&self.drop_picker),
             drop_picker_progress,
+            help_overlay: (self.help_overlay.active || help_overlay_progress > 0.005)
+                .then_some(&self.help_overlay),
+            help_overlay_progress,
             bell_intensity,
             time_secs,
             bell_age_secs,
@@ -1113,6 +1203,31 @@ impl AppState {
                 py,
             ) {
                 DropPickerHit::Row(_) => CursorIcon::Pointer,
+                _ => CursorIcon::Default,
+            }
+        } else if self.help_overlay.active {
+            let (phys_w, phys_h) = self.physical_size();
+            let m = self.atlas.metrics();
+            let px = (self.pointer_x * self.scale_factor) as f32;
+            let py = (self.pointer_y * self.scale_factor) as f32;
+            match help_overlay_hit_test(
+                phys_w,
+                phys_h,
+                m.width,
+                m.height,
+                &self.help_overlay,
+                px,
+                py,
+            ) {
+                DropPickerHit::Row(idx)
+                    if self
+                        .help_overlay
+                        .entries
+                        .get(idx)
+                        .is_some_and(|e| e.action.is_some()) =>
+                {
+                    CursorIcon::Pointer
+                }
                 _ => CursorIcon::Default,
             }
         } else if self.modifiers.ctrl {
@@ -1380,6 +1495,9 @@ impl AppState {
                     self.term.borrow_mut().mark_dirty();
                 }
             }
+            Action::ToggleHelp => {
+                self.toggle_help();
+            }
             Action::SendText(text) => {
                 self.send_to_pty(text.as_bytes());
             }
@@ -1469,11 +1587,60 @@ impl AppState {
         }
     }
 
+    fn handle_help_key(&mut self, event: &KeyEvent) {
+        let max_vis = self.help_max_visible();
+        match event.keysym {
+            Keysym::Escape
+            | Keysym::q
+            | Keysym::Q
+            | Keysym::question
+            | Keysym::slash => {
+                self.close_help();
+            }
+            Keysym::Up | Keysym::k | Keysym::K => {
+                self.help_overlay.move_up(max_vis);
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::Down | Keysym::j | Keysym::J => {
+                self.help_overlay.move_down(max_vis);
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::Page_Up => {
+                self.help_overlay
+                    .scroll_by(-((max_vis / 2).max(1) as isize), max_vis);
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::Page_Down => {
+                self.help_overlay
+                    .scroll_by((max_vis / 2).max(1) as isize, max_vis);
+                self.term.borrow_mut().mark_dirty();
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                if let Some(act) = self.help_overlay.confirm() {
+                    self.start_help_timeline(Dir::Out);
+                    self.update_cursor(false);
+                    if !matches!(act, Action::ToggleHelp) {
+                        self.execute_action(act);
+                    } else {
+                        self.term.borrow_mut().mark_dirty();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_key(&mut self, event: KeyEvent, action: vt_key::Action) {
         // Modal overlays intercept key presses before normal terminal dispatch.
         if self.drop_picker.active {
             if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
                 self.handle_drop_picker_key(&event);
+            }
+            return;
+        }
+        if self.help_overlay.active {
+            if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
+                self.handle_help_key(&event);
             }
             return;
         }
@@ -1893,6 +2060,24 @@ impl PointerHandler for AppState {
                         self.update_cursor(false);
                         continue;
                     }
+                    if self.help_overlay.active {
+                        let m = self.atlas.metrics();
+                        if let DropPickerHit::Row(idx) = help_overlay_hit_test(
+                            phys_w,
+                            phys_h,
+                            m.width,
+                            m.height,
+                            &self.help_overlay,
+                            px,
+                            py,
+                        ) && self.help_overlay.selected != idx
+                        {
+                            self.help_overlay.selected = idx;
+                            self.term.borrow_mut().mark_dirty();
+                        }
+                        self.update_cursor(false);
+                        continue;
+                    }
                     self.update_cursor(false);
                     match self.pointer_drag {
                         PointerDrag::Selecting => {
@@ -1959,6 +2144,37 @@ impl PointerHandler for AppState {
                                     self.start_drop_picker_timeline(Dir::Out);
                                     self.term.borrow_mut().mark_dirty();
                                     self.update_cursor(false);
+                                }
+                                DropPickerHit::InsideCard => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if self.help_overlay.active {
+                        if button == BTN_LEFT {
+                            let m = self.atlas.metrics();
+                            match help_overlay_hit_test(
+                                phys_w,
+                                phys_h,
+                                m.width,
+                                m.height,
+                                &self.help_overlay,
+                                px,
+                                py,
+                            ) {
+                                DropPickerHit::Row(idx) => {
+                                    if let Some(act) = self.help_overlay.select_index(idx) {
+                                        self.start_help_timeline(Dir::Out);
+                                        self.update_cursor(false);
+                                        if !matches!(act, Action::ToggleHelp) {
+                                            self.execute_action(act);
+                                        } else {
+                                            self.term.borrow_mut().mark_dirty();
+                                        }
+                                    }
+                                }
+                                DropPickerHit::Outside => {
+                                    self.close_help();
                                 }
                                 DropPickerHit::InsideCard => {}
                             }
@@ -2046,7 +2262,7 @@ impl PointerHandler for AppState {
                 }
                 PointerEventKind::Release { button, serial, .. } => {
                     self.last_serial = serial;
-                    if self.drop_picker.active {
+                    if self.drop_picker.active || self.help_overlay.active {
                         continue;
                     }
                     let vt_btn = match button {
@@ -2123,6 +2339,14 @@ impl PointerHandler for AppState {
                             self.term.borrow_mut().mark_dirty();
                         } else if steps > 0 {
                             self.drop_picker.move_down();
+                            self.term.borrow_mut().mark_dirty();
+                        }
+                        continue;
+                    }
+                    if self.help_overlay.active {
+                        if steps != 0 {
+                            let max_vis = self.help_max_visible();
+                            self.help_overlay.scroll_by(steps as isize, max_vis);
                             self.term.borrow_mut().mark_dirty();
                         }
                         continue;
@@ -2441,6 +2665,8 @@ fn keysym_to_name(sym: Keysym) -> String {
         Keysym::plus => "plus".to_string(),
         Keysym::equal => "equal".to_string(),
         Keysym::minus => "minus".to_string(),
+        Keysym::question => "question".to_string(),
+        Keysym::slash => "slash".to_string(),
         Keysym::F1 => "f1".to_string(),
         Keysym::F2 => "f2".to_string(),
         Keysym::F3 => "f3".to_string(),

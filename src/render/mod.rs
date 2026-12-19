@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 use crate::boxdraw;
 use crate::config::{AnimationConfig, ColorConfig, CursorShape, Rgb};
 use crate::font::{ATLAS_SIZE, FontAtlas, GlyphKey, char_may_ligate};
-use crate::hints::{DropPicker, Hint};
+use crate::hints::{DropPicker, HelpOverlay, Hint};
 use crate::term::{CellText, FrameData, KittyImagePixels, KittyLayer, ProgressInfo, ProgressKind};
 
 #[repr(C)]
@@ -178,6 +178,9 @@ pub struct FrameOverlays<'a> {
     pub drop_picker: Option<&'a DropPicker>,
     /// Eased `0.0..=1.0` visibility for the drop-picker modal (drives fade + subtle glide).
     pub drop_picker_progress: f32,
+    pub help_overlay: Option<&'a HelpOverlay>,
+    /// Eased `0.0..=1.0` visibility for the shortcuts help modal (drives fade + subtle glide).
+    pub help_overlay_progress: f32,
     /// Eased `0.0..=1.0` intensity for the built-in `kine::clock::Timeline` visual-bell pulse.
     pub bell_intensity: f32,
     pub time_secs: f32,
@@ -252,6 +255,86 @@ pub fn drop_picker_hit_test(
         let idx = ((py - layout.rows_y0) / layout.row_h) as usize;
         if idx < item_count {
             return DropPickerHit::Row(idx);
+        }
+    }
+    DropPickerHit::InsideCard
+}
+
+struct HelpCardLayout {
+    card_x: f32,
+    card_y: f32,
+    card_w: f32,
+    card_h: f32,
+    pad_x: f32,
+    header_h: f32,
+    row_h: f32,
+    rows_y0: f32,
+    footer_y: f32,
+    footer_h: f32,
+    visible_rows: usize,
+    max_visible: usize,
+}
+
+fn help_card_layout(win_w: f32, win_h: f32, cw: f32, ch: f32, item_count: usize) -> HelpCardLayout {
+    let pad_x = (cw * 1.5).round().max(12.0);
+    let card_w = (cw * 60.0 + pad_x * 2.0).min((win_w - 24.0).max(200.0));
+    let header_h = (ch * 1.65).round().max(ch + 10.0);
+    let row_h = (ch * 1.42).round().max(ch + 6.0);
+    let footer_h = (ch * 1.4).round().max(ch + 6.0);
+    let avail_h = (win_h - 48.0 - header_h - footer_h - 2.0).max(row_h * 3.0);
+    let max_visible = (avail_h / row_h).floor().max(3.0) as usize;
+    let visible_rows = item_count.min(max_visible).max(1);
+    let card_h = header_h + 1.0 + visible_rows as f32 * row_h + 1.0 + footer_h;
+    let card_x = ((win_w - card_w) * 0.5).round().max(8.0);
+    let card_y = ((win_h - card_h) * 0.5).round().max(8.0);
+    let rows_y0 = card_y + header_h + 1.0;
+    let footer_y = rows_y0 + visible_rows as f32 * row_h + 1.0;
+    HelpCardLayout {
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        pad_x,
+        header_h,
+        row_h,
+        rows_y0,
+        footer_y,
+        footer_h,
+        visible_rows,
+        max_visible,
+    }
+}
+
+/// Maximum number of visible rows in the centered Help overlay for the given window/cell size.
+pub fn help_overlay_max_visible(win_w: u32, win_h: u32, cw: u32, ch: u32) -> usize {
+    help_card_layout(win_w as f32, win_h as f32, cw as f32, ch as f32, 64).max_visible
+}
+
+/// Hit-test physical pixel coordinates `(px, py)` against the centered GPU Help overlay.
+/// Returns `DropPickerHit::Row(absolute_entry_index)` when over a visible entry row.
+pub fn help_overlay_hit_test(
+    win_w: u32,
+    win_h: u32,
+    cw: u32,
+    ch: u32,
+    help: &HelpOverlay,
+    px: f32,
+    py: f32,
+) -> DropPickerHit {
+    let item_count = help.entries.len();
+    let layout = help_card_layout(win_w as f32, win_h as f32, cw as f32, ch as f32, item_count);
+    if px < layout.card_x
+        || px > layout.card_x + layout.card_w
+        || py < layout.card_y
+        || py > layout.card_y + layout.card_h
+    {
+        return DropPickerHit::Outside;
+    }
+    if py >= layout.rows_y0 && py < layout.rows_y0 + layout.visible_rows as f32 * layout.row_h {
+        let rel = ((py - layout.rows_y0) / layout.row_h) as usize;
+        let abs = help.scroll + rel;
+        if abs < item_count {
+            return DropPickerHit::Row(abs);
         }
     }
     DropPickerHit::InsideCard
@@ -1649,6 +1732,163 @@ impl Renderer {
             }
 
             let footer = "Up/Down  key  Enter  Esc";
+            let footer_y = layout.footer_y + ((layout.footer_h - ch) * 0.5).round();
+            draw_text(
+                footer,
+                layout.card_x + layout.pad_x,
+                footer_y,
+                Rgb::new(0x56, 0x5f, 0x89).to_f32_rgba(1.0),
+                false,
+            );
+        }
+
+        // 7b. Centered GPU Shortcuts & Commands Help Overlay (`Ctrl+Shift+?`)
+        let help_alpha = overlays.help_overlay_progress.clamp(0.0, 1.0);
+        if let Some(help) = overlays.help_overlay
+            && help_alpha > 0.01
+            && !help.entries.is_empty()
+        {
+            let win_h = self.surface_config.height as f32;
+            let mut layout = help_card_layout(win_w, win_h, cw, ch, help.entries.len());
+            let y_shift = ((1.0 - help_alpha) * 14.0).round();
+            layout.card_y += y_shift;
+            layout.rows_y0 += y_shift;
+            layout.footer_y += y_shift;
+
+            self.ov_rect_buf.push(RectInstance {
+                pos: [0.0, 0.0],
+                size: [win_w, win_h],
+                color: [0.04, 0.05, 0.08, 0.45 * help_alpha],
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [layout.card_x - 1.5, layout.card_y - 1.5],
+                size: [layout.card_w + 3.0, layout.card_h + 3.0],
+                color: Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(0.85 * help_alpha),
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [layout.card_x, layout.card_y],
+                size: [layout.card_w, layout.card_h],
+                color: Rgb::new(0x1f, 0x23, 0x35).to_f32_rgba(0.97 * help_alpha),
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [layout.card_x, layout.rows_y0 - 1.0],
+                size: [layout.card_w, 1.0],
+                color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.85 * help_alpha),
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [layout.card_x, layout.footer_y - 1.0],
+                size: [layout.card_w, 1.0],
+                color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.7 * help_alpha),
+            });
+
+            let mut draw_text = |text: &str, x0: f32, y0: f32, mut color: [f32; 4], bold: bool| {
+                color[3] *= help_alpha;
+                for (ci, c) in text.chars().enumerate() {
+                    if let Some(g) = atlas.get_or_rasterize(GlyphKey {
+                        ch: c,
+                        bold,
+                        italic: false,
+                    }) {
+                        self.ov_glyph_buf.push(GlyphInstance {
+                            pos: [
+                                (x0 + ci as f32 * cw + g.left as f32).round(),
+                                (y0 + baseline - g.top as f32).round(),
+                            ],
+                            size: [g.width as f32, g.height as f32],
+                            uv_pos: [g.x as f32 * inv, g.y as f32 * inv],
+                            uv_size: [g.width as f32 * inv, g.height as f32 * inv],
+                            color,
+                            is_color: u32::from(g.is_color),
+                            _pad: [0; 3],
+                        });
+                    }
+                }
+            };
+
+            let header_y = layout.card_y + ((layout.header_h - ch) * 0.5).round();
+            draw_text(
+                "forn — Shortcuts & Commands",
+                layout.card_x + layout.pad_x,
+                header_y,
+                Rgb::new(0xc0, 0xca, 0xf5).to_f32_rgba(1.0),
+                true,
+            );
+
+            let max_scroll = help.entries.len().saturating_sub(layout.visible_rows);
+            let scroll = help.scroll.min(max_scroll);
+            let end = (scroll + layout.visible_rows).min(help.entries.len());
+
+            if help.entries.len() > layout.visible_rows {
+                let page_txt = format!("{}-{} / {}", scroll + 1, end, help.entries.len());
+                let pw = page_txt.chars().count() as f32 * cw;
+                draw_text(
+                    &page_txt,
+                    layout.card_x + layout.card_w - layout.pad_x - pw,
+                    header_y,
+                    Rgb::new(0x56, 0x5f, 0x89).to_f32_rgba(1.0),
+                    false,
+                );
+            }
+
+            let shortcut_col_chars = 18usize;
+            let label_x = layout.card_x + layout.pad_x + (shortcut_col_chars as f32) * cw;
+            let max_label_chars = ((layout.card_x + layout.card_w - layout.pad_x - label_x) / cw)
+                .floor()
+                .max(4.0) as usize;
+
+            for (vis_idx, abs_idx) in (scroll..end).enumerate() {
+                let entry = &help.entries[abs_idx];
+                let row_y = layout.rows_y0 + vis_idx as f32 * layout.row_h;
+                let selected = abs_idx == help.selected;
+
+                // Subtle divider between keyboard commands and mouse/gesture tips.
+                if vis_idx > 0
+                    && entry.action.is_none()
+                    && help.entries[abs_idx - 1].action.is_some()
+                {
+                    self.ov_rect_buf.push(RectInstance {
+                        pos: [layout.card_x + layout.pad_x, row_y],
+                        size: [layout.card_w - layout.pad_x * 2.0, 1.0],
+                        color: Rgb::new(0x41, 0x48, 0x68).to_f32_rgba(0.65 * help_alpha),
+                    });
+                }
+
+                if selected {
+                    self.ov_rect_buf.push(RectInstance {
+                        pos: [layout.card_x + 4.0, row_y + 2.0],
+                        size: [layout.card_w - 8.0, layout.row_h - 4.0],
+                        color: Rgb::new(0x33, 0x46, 0x7c).to_f32_rgba(0.95 * help_alpha),
+                    });
+                }
+
+                let text_y = row_y + ((layout.row_h - ch) * 0.5).round();
+                let key_col = if selected {
+                    Rgb::new(0xe0, 0xaf, 0x68).to_f32_rgba(1.0)
+                } else if entry.action.is_some() {
+                    Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(1.0)
+                } else {
+                    Rgb::new(0x7d, 0xcf, 0xff).to_f32_rgba(0.9)
+                };
+                draw_text(&entry.shortcut, layout.card_x + layout.pad_x, text_y, key_col, true);
+
+                let label_col = if selected {
+                    Rgb::new(0xff, 0xff, 0xff).to_f32_rgba(1.0)
+                } else if entry.action.is_some() {
+                    Rgb::new(0xc0, 0xca, 0xf5).to_f32_rgba(0.95)
+                } else {
+                    Rgb::new(0xa9, 0xb1, 0xd6).to_f32_rgba(0.88)
+                };
+                let label_str = if entry.label.chars().count() > max_label_chars {
+                    let mut s: String = entry.label.chars().take(max_label_chars.saturating_sub(1)).collect();
+                    s.push('…');
+                    s
+                } else {
+                    entry.label.clone()
+                };
+                draw_text(&label_str, label_x, text_y, label_col, selected);
+            }
+
+            let footer = "Up/Down/j/k  Enter run  Esc/? close";
             let footer_y = layout.footer_y + ((layout.footer_h - ch) * 0.5).round();
             draw_text(
                 footer,

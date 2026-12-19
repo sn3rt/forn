@@ -1,8 +1,11 @@
 //! Keyboard hint mode (URLs, file paths with `:line`, git commit SHAs) and
 //! helper utilities for opening links and shell-escaping dropped paths.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+use crate::config::{Action, KeyCombo};
 
 // ------------------------------------------------------------ GPU Drop Picker
 
@@ -188,6 +191,154 @@ impl DropPicker {
                 })
             }
         }
+    }
+}
+
+// ------------------------------------------------------------ GPU Help Overlay
+
+#[derive(Debug, Clone)]
+pub struct HelpEntry {
+    pub shortcut: String,
+    pub label: String,
+    /// `Some(action)` for interactive keybindings (Enter/click runs it); `None` for mouse tips.
+    pub action: Option<Action>,
+}
+
+/// Interactive GPU shortcuts & command cheatsheet modal (`Ctrl+Shift+?`).
+#[derive(Debug, Default)]
+pub struct HelpOverlay {
+    pub active: bool,
+    pub entries: Vec<HelpEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl HelpOverlay {
+    pub fn open(&mut self, keys: &HashMap<KeyCombo, Action>) {
+        // Group duplicate bindings that map to the exact same built-in action
+        // (e.g. `ctrl+shift+?` + `ctrl+shift+/` or `ctrl+shift+=` + `ctrl+shift++`).
+        let mut grouped: Vec<(u8, String, String, Action)> = Vec::new();
+
+        for (combo, action) in keys {
+            let shortcut = combo.display();
+            let prefer_rank = |s: &str| -> u8 {
+                if s.ends_with("+?") || s == "?" || s.ends_with("+=") || s == "=" {
+                    0
+                } else {
+                    1
+                }
+            };
+            if let Some(existing) = grouped.iter_mut().find(|(_, _, _, a)| a == action) {
+                let new_r = prefer_rank(&shortcut);
+                let old_r = prefer_rank(&existing.1);
+                if new_r < old_r || (new_r == old_r && shortcut < existing.1) {
+                    existing.1 = shortcut;
+                }
+            } else {
+                grouped.push((action.sort_order(), shortcut, action.label(), action.clone()));
+            }
+        }
+
+        grouped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut entries: Vec<HelpEntry> = grouped
+            .into_iter()
+            .map(|(_, shortcut, label, action)| HelpEntry {
+                shortcut,
+                label,
+                action: Some(action),
+            })
+            .collect();
+
+        for (shortcut, label) in [
+            ("Shift+Drag", "Select text inside multiplexers"),
+            ("Shift+Alt+Drag", "Rectangular / block selection"),
+            ("Drag edge", "Auto-scroll selection into history"),
+            ("Ctrl+Click", "Open OSC 8 link or URL"),
+            ("Drop file(s)", "Open Copy / Move / Symlink / cd picker"),
+        ] {
+            entries.push(HelpEntry {
+                shortcut: shortcut.to_string(),
+                label: label.to_string(),
+                action: None,
+            });
+        }
+
+        self.entries = entries;
+        self.selected = 0;
+        self.scroll = 0;
+        self.active = true;
+    }
+
+    pub fn close(&mut self) {
+        self.active = false;
+    }
+
+    /// Free cached entries once the close fade-out animation finishes.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub fn clamp_scroll(&mut self, max_visible: usize) {
+        let vis = max_visible.max(1);
+        let max_scroll = self.entries.len().saturating_sub(vis);
+        self.scroll = self.scroll.min(max_scroll);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + vis {
+            self.scroll = self.selected + 1 - vis;
+        }
+    }
+
+    pub fn move_up(&mut self, max_visible: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.selected = if self.selected == 0 {
+            self.entries.len() - 1
+        } else {
+            self.selected - 1
+        };
+        self.clamp_scroll(max_visible);
+    }
+
+    pub fn move_down(&mut self, max_visible: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.entries.len();
+        self.clamp_scroll(max_visible);
+    }
+
+    pub fn scroll_by(&mut self, delta: isize, max_visible: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let vis = max_visible.max(1);
+        let max_scroll = self.entries.len().saturating_sub(vis);
+        self.scroll = if delta < 0 {
+            self.scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.scroll + delta as usize).min(max_scroll)
+        };
+        // Keep selected row within visible window when scrolling with mouse wheel.
+        if self.selected < self.scroll {
+            self.selected = self.scroll;
+        } else if self.selected >= self.scroll + vis {
+            self.selected = (self.scroll + vis - 1).min(self.entries.len() - 1);
+        }
+    }
+
+    pub fn confirm(&mut self) -> Option<Action> {
+        self.select_index(self.selected)
+    }
+
+    pub fn select_index(&mut self, idx: usize) -> Option<Action> {
+        let action = self.entries.get(idx)?.action.clone()?;
+        self.active = false;
+        Some(action)
     }
 }
 
@@ -529,5 +680,32 @@ mod tests {
                 toast: "Changed directory".into(),
             })
         );
+    }
+
+    #[test]
+    fn help_overlay_lists_deduplicated_shortcuts_and_mouse_tips() {
+        let cfg = crate::config::Config::default();
+        let mut help = HelpOverlay::default();
+        help.open(&cfg.keys);
+        assert!(help.active);
+
+        // Aliases (`ctrl+shift+?` + `ctrl+shift+/`, `ctrl+shift+=` + `ctrl+shift++`) deduplicate cleanly.
+        let help_rows: Vec<_> = help
+            .entries
+            .iter()
+            .filter(|e| e.action == Some(Action::ToggleHelp))
+            .collect();
+        assert_eq!(help_rows.len(), 1);
+        assert_eq!(help_rows[0].shortcut, "Ctrl+Shift+?");
+
+        // Smart actions and mouse gesture tips are present.
+        assert!(help.entries.iter().any(|e| e.action == Some(Action::HintMode)));
+        assert!(help.entries.iter().any(|e| e.action == Some(Action::CopyLastOutput)));
+        assert!(help.entries.iter().any(|e| e.action.is_none() && e.shortcut == "Shift+Drag"));
+
+        // Confirming an executable row closes the overlay and returns the action.
+        let act = help.confirm();
+        assert_eq!(act, Some(Action::HintMode));
+        assert!(!help.active);
     }
 }

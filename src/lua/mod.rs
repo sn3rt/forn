@@ -560,6 +560,7 @@ fn build_forn_module(
         "copy_last_output",
         "open_scrollback",
         "hint_mode",
+        "help",
     ] {
         let kind_owned = kind.to_string();
         action.set(
@@ -1425,6 +1426,7 @@ fn parse_action_table(tbl: &Table) -> Result<Action, String> {
         "copy_last_output" => Ok(Action::CopyLastOutput),
         "open_scrollback" => Ok(Action::OpenScrollback),
         "hint_mode" => Ok(Action::HintMode),
+        "help" => Ok(Action::ToggleHelp),
         "send_text" => {
             let text: String = tbl.get("text").map_err(fmt_err)?;
             Ok(Action::SendText(text))
