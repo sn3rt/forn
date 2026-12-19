@@ -404,6 +404,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         middle_pressed: false,
         right_pressed: false,
         pointer_drag: PointerDrag::None,
+        last_drag_scroll: None,
         last_click_time: None,
         click_count: 0,
         start_time,
@@ -441,6 +442,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         }
         state.flush_pty_writes();
         state.process_live_commands();
+        state.tick_drag_scroll();
         state.tick_timelines();
         state.maybe_render();
     }
@@ -503,6 +505,7 @@ struct AppState {
     middle_pressed: bool,
     right_pressed: bool,
     pointer_drag: PointerDrag,
+    last_drag_scroll: Option<Instant>,
     last_click_time: Option<Instant>,
     click_count: u8,
     start_time: Instant,
@@ -651,6 +654,66 @@ impl AppState {
         false
     }
 
+    /// While drag-selecting past the top or bottom edge of the terminal grid, return
+    /// `(scroll_lines_delta, repeat_interval)` to smoothly auto-scroll into scrollback history.
+    fn drag_scroll_step(&self) -> Option<(isize, Duration)> {
+        if self.pointer_drag != PointerDrag::Selecting {
+            return None;
+        }
+        let t = self.term.borrow();
+        if !t.has_selection_anchor() {
+            return None;
+        }
+        let (_, phys_h) = self.physical_size();
+        let (_, pad_y) = self.scaled_padding();
+        let cell_h = self.atlas.metrics().height.max(1) as f32;
+        let py = (self.pointer_y * self.scale_factor) as f32;
+
+        let top_trigger = (pad_y as f32).max(3.0);
+        let grid_bottom = pad_y as f32 + (t.rows() as f32) * cell_h;
+        let bottom_trigger = grid_bottom.min((phys_h as f32 - 3.0).max(top_trigger + 1.0));
+
+        let speed_for = |overshoot: f32| -> (isize, Duration) {
+            if overshoot < cell_h {
+                (1, Duration::from_millis(55))
+            } else if overshoot < cell_h * 3.0 {
+                (2, Duration::from_millis(45))
+            } else if overshoot < cell_h * 6.0 {
+                (4, Duration::from_millis(35))
+            } else {
+                (6, Duration::from_millis(28))
+            }
+        };
+
+        if py < top_trigger && t.can_scroll_up() {
+            let (lines, interval) = speed_for((top_trigger - py).max(0.0));
+            Some((-lines, interval))
+        } else if py >= bottom_trigger && t.can_scroll_down() {
+            let (lines, interval) = speed_for((py - bottom_trigger).max(0.0));
+            Some((lines, interval))
+        } else {
+            None
+        }
+    }
+
+    fn tick_drag_scroll(&mut self) {
+        let Some((delta, interval)) = self.drag_scroll_step() else {
+            self.last_drag_scroll = None;
+            return;
+        };
+        let now = Instant::now();
+        if let Some(last) = self.last_drag_scroll
+            && now.saturating_duration_since(last) < interval
+        {
+            return;
+        }
+        self.last_drag_scroll = Some(now);
+        let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+        let mut t = self.term.borrow_mut();
+        t.scroll_delta(delta);
+        t.update_selection(col, row);
+    }
+
     /// Compute the optimal `calloop` sleep timeout: blocks indefinitely (`None`, 0% idle CPU)
     /// when nothing is animating or pending, waking immediately on Wayland/PTY/IPC/signal events.
     fn next_dispatch_timeout(&self) -> Option<Duration> {
@@ -664,19 +727,31 @@ impl AppState {
             return Some(Duration::from_millis(8));
         }
         let now = Instant::now();
-        if self.needs_animation_tick(now) {
-            return Some(Duration::from_millis(16));
+        let mut timeout: Option<Duration> = None;
+        if let Some((_, interval)) = self.drag_scroll_step() {
+            let rem = self
+                .last_drag_scroll
+                .map(|last| interval.saturating_sub(now.saturating_duration_since(last)))
+                .unwrap_or(Duration::from_millis(1))
+                .max(Duration::from_millis(1));
+            timeout = Some(rem);
         }
-        if let Some(ref toast) = self.toast {
+        if self.needs_animation_tick(now) {
+            let frame = Duration::from_millis(16);
+            timeout = Some(timeout.map_or(frame, |t| t.min(frame)));
+        }
+        if timeout.is_none()
+            && let Some(ref toast) = self.toast
+        {
             let wake_at = if toast.fade_ms > 0 && now < toast.fade_out.start {
                 toast.fade_out.start
             } else {
                 toast.shown_at + TOAST_DURATION
             };
             let rem = wake_at.saturating_duration_since(now);
-            return Some(rem.max(Duration::from_millis(1)));
+            timeout = Some(rem.max(Duration::from_millis(1)));
         }
-        None
+        timeout
     }
 
     fn physical_size(&self) -> (u32, u32) {
@@ -1993,6 +2068,8 @@ impl PointerHandler for AppState {
                         PointerDrag::Selecting => {
                             if button == BTN_LEFT {
                                 self.pointer_drag = PointerDrag::None;
+                                self.last_drag_scroll = None;
+                                self.term.borrow_mut().end_selection_drag();
                                 if self.config.selection.copy_on_select {
                                     let selected = self.term.borrow().selected_text();
                                     if let Some(text) = selected {
@@ -2051,30 +2128,37 @@ impl PointerHandler for AppState {
                         continue;
                     }
                     if steps != 0 {
-                        let tracking = self.term.borrow().mouse_tracking_enabled();
-                        if tracking && !self.modifiers.shift {
-                            let btn = if steps < 0 {
-                                vt_mouse::Button::Four
-                            } else {
-                                vt_mouse::Button::Five
-                            };
-                            for _ in 0..steps.unsigned_abs() {
-                                let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
-                                    action: vt_mouse::Action::Press,
-                                    button: Some(btn),
-                                    mods: self.modifiers,
-                                    x_px: px,
-                                    y_px: py,
-                                    screen_w: phys_w,
-                                    screen_h: phys_h,
-                                    pad_x,
-                                    pad_y,
-                                    any_button_pressed: any_pressed,
-                                });
-                                self.send_to_pty(&bytes);
-                            }
+                        if self.pointer_drag == PointerDrag::Selecting {
+                            let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
+                            let mut t = self.term.borrow_mut();
+                            t.scroll_delta((steps as isize) * 3);
+                            t.update_selection(col, row);
                         } else {
-                            self.term.borrow_mut().scroll_delta((steps as isize) * 3);
+                            let tracking = self.term.borrow().mouse_tracking_enabled();
+                            if tracking && !self.modifiers.shift {
+                                let btn = if steps < 0 {
+                                    vt_mouse::Button::Four
+                                } else {
+                                    vt_mouse::Button::Five
+                                };
+                                for _ in 0..steps.unsigned_abs() {
+                                    let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
+                                        action: vt_mouse::Action::Press,
+                                        button: Some(btn),
+                                        mods: self.modifiers,
+                                        x_px: px,
+                                        y_px: py,
+                                        screen_w: phys_w,
+                                        screen_h: phys_h,
+                                        pad_x,
+                                        pad_y,
+                                        any_button_pressed: any_pressed,
+                                    });
+                                    self.send_to_pty(&bytes);
+                                }
+                            } else {
+                                self.term.borrow_mut().scroll_delta((steps as isize) * 3);
+                            }
                         }
                     }
                 }

@@ -9,6 +9,7 @@ use libghostty_vt::{
     error::Error as VtError,
     fmt::{Format, Formatter},
     focus,
+    grid_ref::TrackedGridRef,
     kitty::graphics::ImageFormat,
     key,
     mode::Mode,
@@ -381,6 +382,8 @@ pub struct MouseInput {
 /// Wrapper around `libghostty-vt` owning the VT state machine, render state,
 /// key/mouse encoders, selection state, and effect queue.
 pub struct Term {
+    // Declared before `terminal` so any tracked selection pin drops while `terminal` is alive.
+    selection_anchor: Option<TrackedGridRef<'static>>,
     terminal: Terminal<'static>,
     render_state: RenderState<'static>,
     row_iter: RowIterator<'static>,
@@ -395,7 +398,6 @@ pub struct Term {
     cell_w: u32,
     cell_h: u32,
     default_cursor: CursorShape,
-    selection_anchor: Option<(u16, u32)>,
     selection_rectangle: bool,
     had_selection: bool,
     uploaded_images: std::collections::HashMap<u32, u64>,
@@ -590,6 +592,16 @@ impl Term {
         };
         let bottom_offset = sb.total.saturating_sub(sb.len);
         bottom_offset.saturating_sub(sb.offset) as usize
+    }
+
+    /// Returns `true` if there is older scrollback above the current viewport.
+    pub fn can_scroll_up(&self) -> bool {
+        self.terminal.scrollbar().is_ok_and(|sb| sb.offset > 0)
+    }
+
+    /// Returns `true` if the viewport is scrolled up and can scroll back down toward live bottom.
+    pub fn can_scroll_down(&self) -> bool {
+        self.scroll_offset_lines() > 0
     }
 
     /// Extract the most recent OSC 133 command output using `Terminal::select_output`.
@@ -864,20 +876,26 @@ impl Term {
 
     // -------------------------------------------------------------- selection
 
+    pub fn has_selection_anchor(&self) -> bool {
+        self.selection_anchor.is_some()
+    }
+
     pub fn begin_selection(&mut self, col: u16, row: u32, rectangle: bool) {
-        self.selection_anchor = Some((col, row));
+        self.selection_anchor = self
+            .terminal
+            .track_grid_ref(Point::Viewport(Coordinate { x: col, y: row }))
+            .ok();
         self.selection_rectangle = rectangle;
         let _ = self.terminal.set_selection(None);
         self.dirty_force = true;
     }
 
     pub fn update_selection(&mut self, col: u16, row: u32) {
-        let Some((ax, ay)) = self.selection_anchor else {
+        let Some(ref anchor) = self.selection_anchor else {
             return;
         };
-        if let (Ok(start), Ok(end)) = (
-            self.terminal
-                .grid_ref(Point::Viewport(Coordinate { x: ax, y: ay })),
+        if let (Ok(Some(start)), Ok(end)) = (
+            anchor.snapshot(&self.terminal),
             self.terminal
                 .grid_ref(Point::Viewport(Coordinate { x: col, y: row })),
         ) {
@@ -885,6 +903,12 @@ impl Term {
             let _ = self.terminal.set_selection(Some(sel));
             self.dirty_force = true;
         }
+    }
+
+    /// Release the tracked drag anchor once the pointer button is released
+    /// (the committed selection remains owned by `libghostty-vt`).
+    pub fn end_selection_drag(&mut self) {
+        self.selection_anchor = None;
     }
 
     pub fn select_word_at(&mut self, col: u16, row: u32) {
@@ -1726,5 +1750,45 @@ mod tests {
         }
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
         assert!(!frame.cells.iter().any(|c| c.selected), "stale selection highlight remained");
+    }
+
+    #[test]
+    fn selection_anchor_tracks_across_scrollback_drag() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(24, 10, 8, 16, &colors, CursorShape::Block, 1024 * 1024)
+            .expect("terminal init");
+
+        // Write 40 lines so lines 00..29 are in scrollback history and 30..39 are visible.
+        let mut buf = String::new();
+        for i in 0..40 {
+            if i > 0 {
+                buf.push_str("\r\n");
+            }
+            buf.push_str(&format!("line-{i:02}"));
+        }
+        term.write_vt(buf.as_bytes());
+
+        assert!(term.can_scroll_up());
+        assert!(!term.can_scroll_down());
+
+        // Start dragging on visible row 8 ("line-38"), then scroll up 15 lines into history
+        // and drag to the top visible row ("line-15").
+        term.begin_selection(6, 8, false);
+        assert!(term.has_selection_anchor());
+
+        term.scroll_delta(-15);
+        assert!(term.can_scroll_down());
+        term.update_selection(0, 0);
+
+        let text = term.selected_text().expect("expected cross-scrollback selection");
+        assert!(text.contains("line-15"), "missing top history line: {text:?}");
+        assert!(text.contains("line-30"), "missing mid boundary line: {text:?}");
+        assert!(text.contains("line-38"), "missing anchored bottom line: {text:?}");
+        assert!(!text.contains("line-39"), "over-selected past anchor: {text:?}");
+
+        // Releasing the drag keeps the committed selection intact while dropping the tracked pin.
+        term.end_selection_drag();
+        assert!(!term.has_selection_anchor());
+        assert_eq!(term.selected_text().as_deref(), Some(text.as_str()));
     }
 }
