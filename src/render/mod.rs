@@ -79,7 +79,7 @@ struct ImageInstance {
 struct GpuImage {
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
 
@@ -2213,6 +2213,33 @@ impl Renderer {
             );
             return;
         }
+        // Fast path: reuse existing Vulkan texture + bind group in-place when
+        // image_id and dimensions match (zero per-frame GPU allocations for video).
+        if let Some(existing) = self.gpu_images.get(&pix.image_id)
+            && existing.width == pix.width
+            && existing.height == pix.height
+        {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &existing.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pix.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pix.width * 4),
+                    rows_per_image: Some(pix.height),
+                },
+                wgpu::Extent3d {
+                    width: pix.width,
+                    height: pix.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return;
+        }
         let format = if self.is_srgb_surface {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -2276,7 +2303,7 @@ impl Renderer {
             GpuImage {
                 width: pix.width,
                 height: pix.height,
-                _texture: texture,
+                texture,
                 bind_group,
             },
         );

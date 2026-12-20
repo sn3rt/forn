@@ -429,6 +429,8 @@ impl Term {
         terminal.resize(cols, rows, cell_w, cell_h)?;
         if kitty_limit > 0 {
             terminal.set_kitty_image_storage_limit(Some(kitty_limit as u64))?;
+            terminal.set_kitty_image_from_shared_mem_allowed(true)?;
+            terminal.set_kitty_image_from_file_allowed(true)?;
         }
 
         let effects = Rc::new(RefCell::new(Vec::new()));
@@ -1015,7 +1017,18 @@ impl Term {
         let snapshot = self.render_state.update(&self.terminal)?;
         let dirty = snapshot.dirty()?;
         let img_gen = snapshot.image_placements_generation().unwrap_or(0);
-        let images_changed = !self.have_image_list || img_gen != self.last_image_gen;
+        let mut images_changed = !self.have_image_list || img_gen != self.last_image_gen;
+        if !images_changed
+            && !self.cached_placements.is_empty()
+            && let Ok(graphics) = self.terminal.kitty_graphics()
+        {
+            images_changed = self.cached_placements.iter().any(|p| {
+                graphics.image(p.image_id).is_some_and(|stored| {
+                    self.uploaded_images.get(&p.image_id).copied()
+                        != Some(stored.generation().unwrap_or(0))
+                })
+            });
+        }
 
         if !self.dirty_force && matches!(dirty, Dirty::Clean) && !images_changed {
             return Ok(false);
@@ -1790,5 +1803,29 @@ mod tests {
         term.end_selection_drag();
         assert!(!term.has_selection_anchor());
         assert_eq!(term.selected_text().as_deref(), Some(text.as_str()));
+    }
+
+    #[test]
+    fn kitty_shm_and_file_transfers_enabled_and_inplace_frame_updates_reupload() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(20, 10, 8, 16, &colors, CursorShape::Block, 64 * 1024 * 1024)
+            .expect("terminal init");
+        assert!(term.terminal.is_kitty_image_from_shared_mem_allowed().unwrap());
+        assert!(term.terminal.is_kitty_image_from_file_allowed().unwrap());
+
+        let mut frame = FrameData::default();
+        // Frame 1: 1x1 red pixel at image id 1 (`\xff\x00\x00` -> "/wAA").
+        term.write_vt(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\");
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert_eq!(frame.new_image_pixels.len(), 1);
+        assert_eq!(frame.new_image_pixels[0].image_id, 1);
+        assert_eq!(frame.new_image_pixels[0].rgba, vec![255, 0, 0, 255]);
+
+        // Frame 2: overwrite same image id 1 with 1x1 green pixel (`\x00\xff\x00` -> "AP8A").
+        term.write_vt(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;AP8A\x1b\\");
+        assert!(term.extract_frame_into(true, &mut frame).unwrap());
+        assert_eq!(frame.new_image_pixels.len(), 1);
+        assert_eq!(frame.new_image_pixels[0].image_id, 1);
+        assert_eq!(frame.new_image_pixels[0].rgba, vec![0, 255, 0, 255]);
     }
 }
