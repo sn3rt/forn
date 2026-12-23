@@ -11,7 +11,7 @@
 
 local transport = ...
 
-local HOSTS = { "forn", "hexe", "oslo" }
+local HOSTS = { "forn", "krax", "oxin", "hexe", "oslo" }
 
 if not transport then
   for _, name in ipairs(HOSTS) do
