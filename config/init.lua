@@ -112,8 +112,8 @@ forn.keys["ctrl+shift+e"] = forn.action.open_scrollback()
 forn.keys["ctrl+shift+h"] = forn.action.hint_mode()
 forn.keys["ctrl+shift+?"] = forn.action.help()
 
--- Custom Lua keybinding using `forn.live` (the same surface future remote
--- socket clients will call into):
+-- Custom Lua keybinding using `forn.live` (the same surface that remote
+-- socket clients use):
 forn.keys["ctrl+shift+o"] = function(live)
   local w = live.window()
   live.set_opacity(w.opacity < 0.99 and 1.0 or 0.90)
