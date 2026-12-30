@@ -1254,9 +1254,7 @@ impl AppState {
         }
 
         let now = Instant::now();
-        if self.needs_animation_tick(now) {
-            self.term.borrow_mut().mark_dirty();
-        }
+        let animate = self.needs_animation_tick(now);
         let old_cursor = self.frame_data.cursor.map(|c| (c.col, c.row));
         let dirty = match self
             .term
@@ -1267,7 +1265,11 @@ impl AppState {
             Err(_) => return,
         };
         if !dirty {
-            return;
+            if !animate {
+                return;
+            }
+            // Reuse cached cells. Pixel payloads are one-shot texture updates.
+            self.frame_data.new_image_pixels.clear();
         }
         if self.frame_data.cursor.map(|c| (c.col, c.row)) != old_cursor {
             self.restart_cursor_blink();

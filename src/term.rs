@@ -1,3 +1,4 @@
+use libghostty_vt::style::{StyleColor, Underline};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Once;
@@ -273,7 +274,8 @@ pub struct CellFlags {
     pub bold: bool,
     pub italic: bool,
     pub faint: bool,
-    pub underline: bool,
+    pub underline: Option<Underline>,
+    pub underline_color: Option<Rgb>,
     pub strikethrough: bool,
     pub wide_spacer: bool,
 }
@@ -1177,8 +1179,13 @@ impl Term {
                         bold: style.bold,
                         italic: style.italic,
                         faint: style.faint,
-                        underline: !is_kitty_placeholder
-                            && style.underline != libghostty_vt::style::Underline::None,
+                        underline: (!is_kitty_placeholder && !style.invisible
+                            && style.underline != Underline::None).then_some(style.underline),
+                        underline_color: match style.underline_color {
+                            StyleColor::None => None,
+                            StyleColor::Rgb(c) => Some(from_vt_rgb(c)),
+                            StyleColor::Palette(i) => Some(from_vt_rgb(vt_colors.palette[i.0 as usize])),
+                        },
                         strikethrough: !is_kitty_placeholder && style.strikethrough,
                         wide_spacer,
                     };
@@ -1186,7 +1193,7 @@ impl Term {
                     if !text.is_empty()
                         || bg.is_some()
                         || selected
-                        || flags.underline
+                        || flags.underline.is_some()
                         || flags.strikethrough
                     {
                         row_cache.cells.push(RenderCell {
@@ -1905,6 +1912,23 @@ mod tests {
 
     fn test_term(cursor: CursorShape) -> Term {
         Term::new(40, 10, 9, 18, &ColorConfig::default(), cursor, 1 << 20).unwrap()
+    }
+
+    #[test]
+    fn styled_underlines_preserve_rgb_palette_and_reset() {
+        let mut term = test_term(CursorShape::Block);
+        term.write_vt(b"\x1b[4:3;58:2::11:22:33mA\x1b[4:2;58:5:1mB\x1b[4:4;59mC\x1b[4:5mD\x1b[24mE");
+        let mut frame = FrameData::default();
+        term.extract_frame_into(true, &mut frame).unwrap();
+        let flags = |i: usize| frame.cells[i].flags;
+        assert_eq!(flags(0).underline, Some(Underline::Curly));
+        assert_eq!(flags(0).underline_color, Some(Rgb::new(11, 22, 33)));
+        assert_eq!(flags(1).underline, Some(Underline::Double));
+        assert_eq!(flags(1).underline_color, Some(ColorConfig::default().palette[1]));
+        assert_eq!(flags(2).underline, Some(Underline::Dotted));
+        assert_eq!(flags(2).underline_color, None);
+        assert_eq!(flags(3).underline, Some(Underline::Dashed));
+        assert_eq!(flags(4).underline, None);
     }
 
     #[test]

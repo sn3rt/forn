@@ -145,6 +145,56 @@ impl<T: Pod> GpuInstanceBuf<T> {
     }
 }
 
+fn push_underline(
+    buf: &mut GpuInstanceBuf<RectInstance>,
+    flags: crate::term::CellFlags,
+    [x, y, width, height]: [f32; 4],
+    baseline: f32,
+    foreground: [f32; 4],
+) {
+    use libghostty_vt::style::Underline;
+    let Some(style) = flags.underline else { return };
+    let color = flags.underline_color.map_or(foreground, |c| c.to_f32_rgba(foreground[3]));
+    let stroke = (height * 0.06).round().max(1.0);
+    let extent = match style {
+        Underline::Double | Underline::Curly => 3.0 * stroke,
+        _ => stroke,
+    };
+    let top = y + (baseline + stroke + 1.0).min(height - extent).max(0.0);
+    let mut line = |dx: f32, dy: f32, w: f32| {
+        buf.push(RectInstance {
+            pos: [x + dx, top + dy],
+            size: [w.min(width - dx), stroke.min(height - (top - y) - dy)],
+            color,
+        });
+    };
+    match style {
+        Underline::Double if extent <= height => {
+            line(0.0, 0.0, width);
+            line(0.0, 2.0 * stroke, width);
+        }
+        Underline::Curly if extent <= height => {
+            for i in 0..width as u32 {
+                let t = (x + i as f32) * std::f32::consts::TAU / (6.0 * stroke);
+                line(i as f32, ((1.0 + t.sin()) * stroke).round(), 1.0);
+            }
+        }
+        Underline::Dotted | Underline::Dashed => {
+            let dash = if style == Underline::Dotted { stroke } else { 4.0 * stroke };
+            let period = dash + stroke * 2.0;
+            // Keep the pattern aligned across cells and shaping runs.
+            let mut dx = -(x % period);
+            while dx < width {
+                if dx + dash > 0.0 {
+                    line(dx.max(0.0), 0.0, dash + dx.min(0.0));
+                }
+                dx += period;
+            }
+        }
+        _ => line(0.0, 0.0, width),
+    }
+}
+
 #[inline]
 fn push_bg_rect(buf: &mut GpuInstanceBuf<RectInstance>, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
     if let Some(last) = buf.cpu.last_mut()
@@ -1174,14 +1224,7 @@ impl Renderer {
             let fg_alpha = if cell.flags.faint { 0.65 } else { 1.0 };
             let fg_rgba = fg_rgb.to_f32_rgba(fg_alpha);
 
-            if cell.flags.underline {
-                let uy = (y + baseline + 2.0).min(y + ch - 1.0);
-                self.fg_buf.push(RectInstance {
-                    pos: [x, uy],
-                    size: [cell_span, 1.0_f32.max(ch * 0.06)],
-                    color: fg_rgba,
-                });
-            }
+            push_underline(&mut self.fg_buf, cell.flags, [x, y, cell_span, ch], baseline, fg_rgba);
             if cell.flags.strikethrough {
                 let sy = y + ch * 0.5;
                 self.fg_buf.push(RectInstance {
@@ -1269,14 +1312,7 @@ impl Renderer {
                         } else if let Some(bg2) = c2.bg {
                             push_bg_rect(&mut self.bg_buf, x2, y, span2, ch, bg2.to_f32_rgba(1.0));
                         }
-                        if c2.flags.underline {
-                            let uy = (y + baseline + 2.0).min(y + ch - 1.0);
-                            self.fg_buf.push(RectInstance {
-                                pos: [x2, uy],
-                                size: [span2, 1.0_f32.max(ch * 0.06)],
-                                color: fg_rgba,
-                            });
-                        }
+                        push_underline(&mut self.fg_buf, c2.flags, [x2, y, span2, ch], baseline, fg_rgba);
                         if c2.flags.strikethrough {
                             let sy = y + ch * 0.5;
                             self.fg_buf.push(RectInstance {
@@ -2412,6 +2448,26 @@ fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn underline_geometry_stays_in_cell() {
+        use libghostty_vt::style::Underline::*;
+        for style in [Single, Double, Curly, Dotted, Dashed] {
+            let mut buf = GpuInstanceBuf::new("test");
+            let flags = crate::term::CellFlags {
+                underline: Some(style),
+                underline_color: Some(Rgb::new(255, 0, 0)),
+                ..Default::default()
+            };
+            push_underline(&mut buf, flags, [5.0, 4.0, 10.0, 18.0], 16.0, [1.0; 4]);
+            assert!(!buf.cpu.is_empty());
+            for rect in &buf.cpu {
+                assert!(rect.pos[0] >= 5.0 && rect.pos[0] + rect.size[0] <= 15.0);
+                assert!(rect.pos[1] >= 4.0 && rect.pos[1] + rect.size[1] <= 22.0);
+                assert_eq!(rect.color, [1.0, 0.0, 0.0, 1.0]);
+            }
+        }
+    }
 
     #[test]
     fn compose_post_shader_injects_prelude_and_kine_wgsl_helpers() {
