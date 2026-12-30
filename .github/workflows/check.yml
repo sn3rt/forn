@@ -1,0 +1,23 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Check Rust and sample configuration
+        run: |
+          nix develop --command bash -euc '
+            cargo fmt --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+            cargo run --locked -- --check-config -c config/init.lua
+          '
+      - name: Build Nix package
+        run: nix build --no-link
