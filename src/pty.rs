@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -6,11 +6,13 @@ use std::path::Path;
 
 use crate::config::ShellConfig;
 
+const MAX_PENDING_INPUT: usize = 16 * 1024 * 1024;
+
 /// Non-blocking Linux PTY owning the master file descriptor and child PID.
 pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
-    write_buf: Vec<u8>,
+    write_buf: VecDeque<u8>,
 }
 
 impl Pty {
@@ -138,7 +140,7 @@ impl Pty {
         Ok(Self {
             master,
             child_pid: pid,
-            write_buf: Vec::new(),
+            write_buf: VecDeque::new(),
         })
     }
 
@@ -195,28 +197,31 @@ impl Pty {
         if data.is_empty() {
             return Ok(());
         }
-        self.write_buf.extend_from_slice(data);
+        if data.len() > MAX_PENDING_INPUT - self.write_buf.len() {
+            return Err(io::Error::other("PTY input queue limit exceeded"));
+        }
+        self.write_buf.extend(data);
         self.flush()
     }
 
     /// Flush any queued output bytes without blocking the event loop.
     pub fn flush(&mut self) -> io::Result<()> {
         while !self.write_buf.is_empty() {
+            let (front, _) = self.write_buf.as_slices();
+            // SAFETY: front is a valid contiguous slice for the duration of write.
             let n = unsafe {
-                libc::write(
-                    self.master.as_raw_fd(),
-                    self.write_buf.as_ptr().cast(),
-                    self.write_buf.len(),
-                )
+                libc::write(self.master.as_raw_fd(), front.as_ptr().cast(), front.len())
             };
             if n > 0 {
                 self.write_buf.drain(..n as usize);
             } else {
                 let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::EAGAIN | libc::EINTR) => return Ok(()),
-                    _ => return Err(err),
+                if n < 0 && matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+                    return Ok(());
                 }
+                // A failed write must not keep the retry timer active forever.
+                self.write_buf.clear();
+                return Err(if n == 0 { io::ErrorKind::WriteZero.into() } else { err });
             }
         }
         Ok(())
@@ -361,6 +366,18 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn oversized_input_is_rejected_without_partial_delivery() {
+        let shell = ShellConfig {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "read line".into()],
+            ..Default::default()
+        };
+        let mut pty = Pty::spawn(&shell, 80, 24, 8, 16, None).unwrap();
+        assert!(pty.write(&vec![0; MAX_PENDING_INPUT + 1]).is_err());
+        assert!(!pty.has_pending_write());
+    }
 
     #[test]
     fn spawns_command_and_reads_output() {

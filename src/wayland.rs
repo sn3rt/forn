@@ -1049,14 +1049,14 @@ impl AppState {
     }
 
     fn flush_pty_writes(&mut self) {
-        if self.pty.has_pending_write() {
-            let _ = self.pty.flush();
+        if self.pty.has_pending_write() && let Err(err) = self.pty.flush() {
+            self.show_toast(format!("PTY write failed: {err}"));
         }
     }
 
     fn send_to_pty(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            let _ = self.pty.write(bytes);
+        if let Err(err) = self.pty.write(bytes) {
+            self.show_toast(format!("PTY write failed: {err}"));
         }
     }
 
@@ -1224,9 +1224,9 @@ impl AppState {
             t.mark_dirty();
             c
         };
-        let _ = self
-            .pty
-            .resize(cols, rows, metrics.width as u16, metrics.height as u16);
+        if let Err(err) = self.pty.resize(cols, rows, metrics.width as u16, metrics.height as u16) {
+            eprintln!("forn: PTY resize failed: {err}");
+        }
 
         if changed {
             self.lua_host.update_live_snapshot(|s| {
