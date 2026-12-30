@@ -16,7 +16,9 @@ use libghostty_vt::{key as vt_key, mouse as vt_mouse};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
-use smithay_client_toolkit::data_device_manager::data_source::{CopyPasteSource, DataSourceHandler};
+use smithay_client_toolkit::data_device_manager::data_source::{
+    CopyPasteSource, DataSourceHandler,
+};
 use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -121,8 +123,7 @@ impl ScrollAccumulator {
     fn accumulate(&mut self, scroll: AxisScroll) -> i32 {
         let steps = if scroll.value120 != 0 {
             self.remainder_px = 0.0;
-            if self.remainder_v120 != 0
-                && self.remainder_v120.signum() != scroll.value120.signum()
+            if self.remainder_v120 != 0 && self.remainder_v120.signum() != scroll.value120.signum()
             {
                 self.remainder_v120 = 0;
             }
@@ -137,9 +138,7 @@ impl ScrollAccumulator {
         } else if scroll.absolute != 0.0 {
             self.remainder_v120 = 0;
             // Drop stale opposite-sign remainder so direction reversals feel immediate.
-            if self.remainder_px != 0.0
-                && self.remainder_px.signum() != scroll.absolute.signum()
-            {
+            if self.remainder_px != 0.0 && self.remainder_px.signum() != scroll.absolute.signum() {
                 self.remainder_px = 0.0;
             }
             self.remainder_px += scroll.absolute;
@@ -257,19 +256,25 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     // Bind wl_data_device immediately for the initial seat (SCTK's SeatState::new binds
     // existing seats during startup without firing SeatHandler::new_seat).
-    let data_device = data_device_manager
-        .as_ref()
-        .and_then(|ddm| seat_state.seats().next().map(|seat| ddm.get_data_device(&qh, &seat)));
+    let data_device = data_device_manager.as_ref().and_then(|ddm| {
+        seat_state
+            .seats()
+            .next()
+            .map(|seat| ddm.get_data_device(&qh, &seat))
+    });
 
-    let fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> =
-        globals.bind(&qh, 1..=1, ()).ok();
+    let fractional_scale_manager: Option<
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    > = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
 
     let surface = compositor_state.create_surface(&qh);
     let _fractional_scale = fractional_scale_manager
         .as_ref()
         .map(|m| m.get_fractional_scale(&surface, &qh, ()));
-    let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
+    let viewport = viewporter
+        .as_ref()
+        .map(|v| v.get_viewport(&surface, &qh, ()));
 
     let scale_factor = 1.0_f64;
     let atlas = FontAtlas::new(&config.font, scale_factor);
@@ -325,8 +330,8 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
         ls.commit();
         ShellSurface::Layer(ls)
     } else {
-        let xdg_shell = XdgShell::bind(&globals, &qh)
-            .map_err(|e| format!("xdg_wm_base unavailable: {e}"))?;
+        let xdg_shell =
+            XdgShell::bind(&globals, &qh).map_err(|e| format!("xdg_wm_base unavailable: {e}"))?;
         let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
         window.set_title(&config.window.title);
         window.set_app_id(&config.window.app_id);
@@ -422,20 +427,23 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
         && let Ok(ipc_fd) = srv.as_fd().try_clone_to_owned()
     {
         let ipc_source = Generic::new(ipc_fd, Interest::READ, Mode::Level);
-        loop_handle.insert_source(ipc_source, |_, _, state: &mut AppState| {
-            state.ipc_ready = true;
-            Ok(PostAction::Continue)
-        }).map_err(|e| format!("failed to monitor IPC listener: {e}"))?;
+        loop_handle
+            .insert_source(ipc_source, |_, _, state: &mut AppState| {
+                state.ipc_ready = true;
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| format!("failed to monitor IPC listener: {e}"))?;
     }
 
     if let Ok(signals) = Signals::new(&[Signal::SIGUSR1, Signal::SIGCHLD]) {
-        let _ = loop_handle.insert_source(signals, |ev, _, state: &mut AppState| match ev.signal() {
-            Signal::SIGUSR1 => state.reload_config(),
-            Signal::SIGCHLD if state.pty.try_wait().is_some() => {
-                state.should_exit = true;
-            }
-            _ => {}
-        });
+        let _ =
+            loop_handle.insert_source(signals, |ev, _, state: &mut AppState| match ev.signal() {
+                Signal::SIGUSR1 => state.reload_config(),
+                Signal::SIGCHLD if state.pty.try_wait().is_some() => {
+                    state.should_exit = true;
+                }
+                _ => {}
+            });
     }
 
     // Native XDG Desktop Portal dark/light watcher -> fires `forn.on.color_scheme`.
@@ -539,7 +547,9 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
             .map_err(|e| format!("event loop error: {e}"))?;
 
         if state.ipc_ready || state.ipc_timeout() == Some(Duration::ZERO) {
-            state.poll_ipc().map_err(|e| format!("IPC registration failed: {e}"))?;
+            state
+                .poll_ipc()
+                .map_err(|e| format!("IPC registration failed: {e}"))?;
         }
         state.flush_pty_writes();
         state.process_live_commands();
@@ -566,7 +576,10 @@ fn apply_shader_file(renderer: &mut Renderer, path: &Path, config_dir: &Path) {
             }
         }
         Err(err) => {
-            eprintln!("forn: failed to read shader '{}': {err}", resolved.display());
+            eprintln!(
+                "forn: failed to read shader '{}': {err}",
+                resolved.display()
+            );
         }
     }
 }
@@ -940,9 +953,7 @@ impl AppState {
     /// Compute the optimal `calloop` sleep timeout: blocks indefinitely (`None`, 0% idle CPU)
     /// when nothing is animating or pending, waking immediately on Wayland/PTY/IPC/signal events.
     fn next_dispatch_timeout(&self) -> Option<Duration> {
-        if self.pty.has_pending_write()
-            || self.sync_output_since.is_some()
-        {
+        if self.pty.has_pending_write() || self.sync_output_since.is_some() {
             return Some(Duration::from_millis(8));
         }
         let now = Instant::now();
@@ -975,7 +986,10 @@ impl AppState {
             Duration::from_millis(due_ms.saturating_sub(now_ms).max(1))
         });
         let (_, blink) = self.cursor_blink_phase(now);
-        [timeout, image_frame, blink, self.ipc_timeout()].into_iter().flatten().min()
+        [timeout, image_frame, blink, self.ipc_timeout()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn physical_size(&self) -> (u32, u32) {
@@ -1000,13 +1014,17 @@ impl AppState {
 
     fn poll_ipc(&mut self) -> std::io::Result<()> {
         self.ipc_ready = false;
-        let Some(srv) = &mut self.ipc_server else { return Ok(()) };
+        let Some(srv) = &mut self.ipc_server else {
+            return Ok(());
+        };
         srv.poll_clients(|verb, args| self.lua_host.dispatch_live_call(verb, args));
 
         // Change watches outside dispatch. Blocked writers wake only on writable
         // readiness. Sockets with empty queues sleep until input or idle expiry.
         self.ipc_watches.retain(|&(raw, writing, token)| {
-            let keep = srv.interests().any(|(fd, w)| (fd.as_raw_fd(), w) == (raw, writing));
+            let keep = srv
+                .interests()
+                .any(|(fd, w)| (fd.as_raw_fd(), w) == (raw, writing));
             if !keep {
                 self.loop_handle.remove(token);
             }
@@ -1017,12 +1035,19 @@ impl AppState {
             if self.ipc_watches.iter().any(|w| w.0 == raw) {
                 continue;
             }
-            let interest = if writing { Interest::WRITE } else { Interest::READ };
+            let interest = if writing {
+                Interest::WRITE
+            } else {
+                Interest::READ
+            };
             let source = Generic::new(fd.try_clone_to_owned()?, interest, Mode::Level);
-            let token = self.loop_handle.insert_source(source, |_, _, state| {
-                state.ipc_ready = true;
-                Ok(PostAction::Continue)
-            }).map_err(|e| std::io::Error::other(e.to_string()))?;
+            let token = self
+                .loop_handle
+                .insert_source(source, |_, _, state| {
+                    state.ipc_ready = true;
+                    Ok(PostAction::Continue)
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             self.ipc_watches.push((raw, writing, token));
         }
         Ok(())
@@ -1049,7 +1074,9 @@ impl AppState {
     }
 
     fn flush_pty_writes(&mut self) {
-        if self.pty.has_pending_write() && let Err(err) = self.pty.flush() {
+        if self.pty.has_pending_write()
+            && let Err(err) = self.pty.flush()
+        {
             self.show_toast(format!("PTY write failed: {err}"));
         }
     }
@@ -1128,8 +1155,7 @@ impl AppState {
                 }
                 LiveCommand::SetOpacity(opacity) => {
                     self.config.window.opacity = opacity;
-                    self.lua_host
-                        .update_live_snapshot(|s| s.opacity = opacity);
+                    self.lua_host.update_live_snapshot(|s| s.opacity = opacity);
                     self.term.borrow_mut().mark_dirty();
                 }
                 LiveCommand::SetFontSize(size) => {
@@ -1165,9 +1191,11 @@ impl AppState {
                 } else {
                     let _ = self.renderer.set_post_shader(None);
                 }
-                if let Err(e) = self.term.borrow_mut().set_image_sources(
-                    new_cfg.security.kitty_file, new_cfg.security.kitty_shm,
-                ) {
+                if let Err(e) = self
+                    .term
+                    .borrow_mut()
+                    .set_image_sources(new_cfg.security.kitty_file, new_cfg.security.kitty_shm)
+                {
                     eprintln!("forn: failed to update Kitty image permissions: {e:?}");
                     return;
                 }
@@ -1224,7 +1252,10 @@ impl AppState {
             t.mark_dirty();
             c
         };
-        if let Err(err) = self.pty.resize(cols, rows, metrics.width as u16, metrics.height as u16) {
+        if let Err(err) = self
+            .pty
+            .resize(cols, rows, metrics.width as u16, metrics.height as u16)
+        {
             eprintln!("forn: PTY resize failed: {err}");
         }
 
@@ -1240,11 +1271,18 @@ impl AppState {
     fn build_hud_pills(&self, now: Instant) -> Vec<(String, f32)> {
         if let Some(question) = &self.confirmation {
             let prompt = match question {
-                Confirmation::Paste(text) => format!("Paste {} bytes with control characters?", text.len()),
-                Confirmation::Clipboard(text) => format!("OSC 52: replace clipboard ({} bytes)?", text.len()),
+                Confirmation::Paste(text) => {
+                    format!("Paste {} bytes with control characters?", text.len())
+                }
+                Confirmation::Clipboard(text) => {
+                    format!("OSC 52: replace clipboard ({} bytes)?", text.len())
+                }
                 Confirmation::Close => "Close running job?".into(),
             };
-            return vec![(prompt, 1.0), ("Ctrl+Shift+Y: yes   Esc: cancel".into(), 1.0)];
+            return vec![
+                (prompt, 1.0),
+                ("Ctrl+Shift+Y: yes   Esc: cancel".into(), 1.0),
+            ];
         }
         let mut pills = Vec::new();
         if let Some(summary) = self.term.borrow().search_summary() {
@@ -1339,10 +1377,12 @@ impl AppState {
             hints: &visible_hints,
             hint_typed_len: self.hint_mode.typed.len(),
             hud_pills: &hud_pills,
-            drop_picker: (self.confirmation.is_none() && (self.drop_picker.active || drop_picker_progress > 0.005))
+            drop_picker: (self.confirmation.is_none()
+                && (self.drop_picker.active || drop_picker_progress > 0.005))
                 .then_some(&self.drop_picker),
             drop_picker_progress,
-            help_overlay: (self.confirmation.is_none() && (self.help_overlay.active || help_overlay_progress > 0.005))
+            help_overlay: (self.confirmation.is_none()
+                && (self.help_overlay.active || help_overlay_progress > 0.005))
                 .then_some(&self.help_overlay),
             help_overlay_progress,
             bell_intensity,
@@ -1505,11 +1545,11 @@ impl AppState {
             let tx = self.pipe_tx.clone();
             let _ = std::thread::Builder::new()
                 .name("forn-paste".into())
-                .spawn(move || {
-                    match read_offer(pipe) {
-                        Ok(text) => { let _ = tx.send(PipeResult::Clipboard(text)); }
-                        Err(err) => eprintln!("forn: clipboard read failed: {err}"),
+                .spawn(move || match read_offer(pipe) {
+                    Ok(text) => {
+                        let _ = tx.send(PipeResult::Clipboard(text));
                     }
+                    Err(err) => eprintln!("forn: clipboard read failed: {err}"),
                 });
         }
     }
@@ -1799,11 +1839,7 @@ impl AppState {
     fn handle_help_key(&mut self, event: &KeyEvent) {
         let max_vis = self.help_max_visible();
         match event.keysym {
-            Keysym::Escape
-            | Keysym::q
-            | Keysym::Q
-            | Keysym::question
-            | Keysym::slash => {
+            Keysym::Escape | Keysym::q | Keysym::Q | Keysym::question | Keysym::slash => {
                 self.close_help();
             }
             Keysym::Up | Keysym::k | Keysym::K => {
@@ -1844,7 +1880,8 @@ impl AppState {
             if matches!(action, vt_key::Action::Press) {
                 if event.keysym == Keysym::Escape {
                     self.confirmation = None;
-                } else if self.modifiers.ctrl && self.modifiers.shift
+                } else if self.modifiers.ctrl
+                    && self.modifiers.shift
                     && matches!(event.keysym, Keysym::y | Keysym::Y)
                 {
                     match self.confirmation.take().unwrap() {
@@ -1976,13 +2013,7 @@ impl CompositorHandler for AppState {
     ) {
     }
 
-    fn frame(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: u32,
-    ) {
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending = false;
         self.maybe_render();
     }
@@ -2556,9 +2587,8 @@ impl PointerHandler for AppState {
                             }
                         }
                         PointerDrag::Forwarded(_) => {
-                            let still_pressed = self.left_pressed
-                                || self.middle_pressed
-                                || self.right_pressed;
+                            let still_pressed =
+                                self.left_pressed || self.middle_pressed || self.right_pressed;
                             let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
                                 action: vt_mouse::Action::Release,
                                 button: vt_btn,
@@ -2912,7 +2942,10 @@ fn blink_phase(elapsed: Duration) -> (bool, Option<Duration>) {
     let interval = CURSOR_BLINK_INTERVAL.as_millis();
     let ms = elapsed.as_millis();
     let remaining = (interval - ms % interval) as u64;
-    ((ms / interval) % 2 == 1, Some(Duration::from_millis(remaining)))
+    (
+        (ms / interval) % 2 == 1,
+        Some(Duration::from_millis(remaining)),
+    )
 }
 
 /// The character a key types without Shift, Caps Lock or AltGr in the active layout, as the
@@ -3171,8 +3204,14 @@ mod tests {
         const EVDEV_KP7: u32 = 71;
         let us = keymap("us");
         assert_eq!(unshifted_char(Some(&us), 0, EVDEV_Q, Keysym::Q), Some('q'));
-        assert_eq!(unshifted_char(Some(&us), 0, EVDEV_1, Keysym::exclam), Some('1'));
-        assert_eq!(unshifted_char(Some(&us), 0, EVDEV_KP7, Keysym::KP_7), Some('7'));
+        assert_eq!(
+            unshifted_char(Some(&us), 0, EVDEV_1, Keysym::exclam),
+            Some('1')
+        );
+        assert_eq!(
+            unshifted_char(Some(&us), 0, EVDEV_KP7, Keysym::KP_7),
+            Some('7')
+        );
         let fr = keymap("fr");
         assert_eq!(unshifted_char(Some(&fr), 0, EVDEV_1, Keysym::_1), Some('&'));
         assert_eq!(unshifted_char(None, 0, EVDEV_Q, Keysym::Q), Some('q'));

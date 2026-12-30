@@ -158,13 +158,14 @@ fn main() -> ExitCode {
         }
     };
 
-    let (lua_host, mut config) = match LuaHost::load_with_policy(cli.config.as_deref(), cli.no_plugins, cli.check_config) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("forn: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (lua_host, mut config) =
+        match LuaHost::load_with_policy(cli.config.as_deref(), cli.no_plugins, cli.check_config) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("forn: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     if cli.check_config {
         println!(

@@ -11,12 +11,14 @@ use libghostty_vt::{
     fmt::{Format, Formatter},
     focus,
     grid_ref::TrackedGridRef,
-    kitty::graphics::ImageFormat,
     key,
+    kitty::graphics::ImageFormat,
     mode::Mode,
     mouse,
     point::{Coordinate, Point, Space},
-    render::{CellIterator, Dirty, ImageIterator, ImageLayer, ImageProtocol, RenderState, RowIterator},
+    render::{
+        CellIterator, Dirty, ImageIterator, ImageLayer, ImageProtocol, RenderState, RowIterator,
+    },
     report::{ColorScheme, SizeReportSize},
     screen::CellWide,
     search::{MatchBuffer, Search},
@@ -119,7 +121,9 @@ impl effect::OnTitleChanged for EffectCollector {
     fn on_title_changed(&mut self, terminal: &Terminal<'_>) {
         if let Ok(bytes) = terminal.title() {
             let title = String::from_utf8_lossy(bytes).into_owned();
-            self.queue.borrow_mut().push(TermEffect::TitleChanged(title));
+            self.queue
+                .borrow_mut()
+                .push(TermEffect::TitleChanged(title));
         }
     }
 }
@@ -194,10 +198,12 @@ impl effect::OnProgressReport for EffectCollector {
             Ok(effect::ProgressState::Pause) => ProgressKind::Pause,
             _ => ProgressKind::Remove,
         };
-        self.queue.borrow_mut().push(TermEffect::Progress(ProgressInfo {
-            kind,
-            percent: report.progress(),
-        }));
+        self.queue
+            .borrow_mut()
+            .push(TermEffect::Progress(ProgressInfo {
+                kind,
+                percent: report.progress(),
+            }));
     }
 }
 
@@ -222,7 +228,10 @@ impl effect::OnClipboardWrite for EffectCollector {
         write: effect::ClipboardWrite<'t>,
     ) -> effect::Replied {
         for item in write.contents() {
-            if item.mime.is_empty() || item.mime == b"text/plain" || item.mime == b"text/plain;charset=utf-8" {
+            if item.mime.is_empty()
+                || item.mime == b"text/plain"
+                || item.mime == b"text/plain;charset=utf-8"
+            {
                 let text = String::from_utf8_lossy(item.data).into_owned();
                 self.queue
                     .borrow_mut()
@@ -356,7 +365,9 @@ impl FrameData {
             CellText::Cluster(off, len) => {
                 let s = off as usize;
                 let e = s + len as usize;
-                self.cluster_buf.get(s..e).and_then(|str_s| str_s.chars().next())
+                self.cluster_buf
+                    .get(s..e)
+                    .and_then(|str_s| str_s.chars().next())
             }
         }
     }
@@ -879,12 +890,12 @@ impl Term {
 
     /// Encode pasted text honoring bracketed paste mode (mode 2004).
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
-        let bracketed = self
-            .terminal
-            .mode(Mode::BRACKETED_PASTE)
-            .unwrap_or(false);
+        let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
         // Normalize CRLF/LF to CR for terminal input and strip any embedded bracketed-paste end sequence.
-        let sanitized = text.replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
+        let sanitized = text
+            .replace("\x1b[201~", "")
+            .replace("\r\n", "\r")
+            .replace('\n', "\r");
         if bracketed {
             let mut out = Vec::with_capacity(sanitized.len() + 12);
             out.extend_from_slice(b"\x1b[200~");
@@ -898,11 +909,7 @@ impl Term {
 
     /// Encode focus gained/lost if the running program requested mode 1004.
     pub fn encode_focus(&self, focused: bool) -> Vec<u8> {
-        if !self
-            .terminal
-            .mode(Mode::FOCUS_EVENT)
-            .unwrap_or(false)
-        {
+        if !self.terminal.mode(Mode::FOCUS_EVENT).unwrap_or(false) {
             return Vec::new();
         }
         let ev = if focused {
@@ -1025,7 +1032,8 @@ impl Term {
         if self.cols > 0
             && self.rows > 0
             && let (Ok(start), Ok(end)) = (
-                self.terminal.grid_ref(Point::Viewport(Coordinate { x: 0, y: 0 })),
+                self.terminal
+                    .grid_ref(Point::Viewport(Coordinate { x: 0, y: 0 })),
                 self.terminal.grid_ref(Point::Viewport(Coordinate {
                     x: self.cols - 1,
                     y: (self.rows - 1) as u32,
@@ -1159,8 +1167,7 @@ impl Term {
                                 CellText::Empty
                             } else {
                                 let len = row_cache.cluster_buf.len() - start;
-                                if let (Ok(off), Ok(l)) =
-                                    (u32::try_from(start), u16::try_from(len))
+                                if let (Ok(off), Ok(l)) = (u32::try_from(start), u16::try_from(len))
                                 {
                                     CellText::Cluster(off, l)
                                 } else {
@@ -1184,12 +1191,16 @@ impl Term {
                         bold: style.bold,
                         italic: style.italic,
                         faint: style.faint,
-                        underline: (!is_kitty_placeholder && !style.invisible
-                            && style.underline != Underline::None).then_some(style.underline),
+                        underline: (!is_kitty_placeholder
+                            && !style.invisible
+                            && style.underline != Underline::None)
+                            .then_some(style.underline),
                         underline_color: match style.underline_color {
                             StyleColor::None => None,
                             StyleColor::Rgb(c) => Some(from_vt_rgb(c)),
-                            StyleColor::Palette(i) => Some(from_vt_rgb(vt_colors.palette[i.0 as usize])),
+                            StyleColor::Palette(i) => {
+                                Some(from_vt_rgb(vt_colors.palette[i.0 as usize]))
+                            }
                         },
                         strikethrough: !is_kitty_placeholder && style.strikethrough,
                         wide_spacer,
@@ -1330,9 +1341,7 @@ impl Term {
                     else {
                         continue;
                     };
-                    let Ok(Some(end)) = self
-                        .terminal
-                        .point_from_grid_ref(m.end(), Space::Viewport)
+                    let Ok(Some(end)) = self.terminal.point_from_grid_ref(m.end(), Space::Viewport)
                     else {
                         continue;
                     };
@@ -1474,12 +1483,24 @@ mod tests {
         term.write_vt(b"\x1b_Ga=T,f=32,i=7,s=1,v=1,q=2;/wAA/w==\x1b\\");
 
         let effects = term.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, TermEffect::TitleChanged(t) if t == "forn-test")));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, TermEffect::TitleChanged(t) if t == "forn-test"))
+        );
         assert!(effects.iter().any(|e| matches!(e, TermEffect::Bell)));
 
-        let frame = term.extract_frame(true).unwrap().expect("frame should be dirty");
+        let frame = term
+            .extract_frame(true)
+            .unwrap()
+            .expect("frame should be dirty");
         assert!(frame.cells.iter().any(|c| c.text == CellText::Char('H')));
-        assert!(frame.cells.iter().any(|c| c.text == CellText::Char('f') && c.flags.bold));
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.text == CellText::Char('f') && c.flags.bold)
+        );
         assert_eq!(frame.images.len(), 1);
         assert_eq!(frame.images[0].image_id, 7);
         assert_eq!(frame.new_image_pixels.len(), 1);
@@ -1528,14 +1549,20 @@ mod tests {
 
         // Bracketed paste mode 2004 + focus reporting mode 1004.
         term.write_vt(b"\x1b[?2004h\x1b[?1004h");
-        assert_eq!(term.encode_paste("abc\x1b[201~def"), b"\x1b[200~abcdef\x1b[201~");
+        assert_eq!(
+            term.encode_paste("abc\x1b[201~def"),
+            b"\x1b[200~abcdef\x1b[201~"
+        );
         assert_eq!(term.encode_focus(true), b"\x1b[I");
         assert_eq!(term.encode_focus(false), b"\x1b[O");
 
         // Ctrl+C encodes to ETX (0x03) both with utf8=None and with xkbcommon's utf8="\x03".
         let encoded = term.encode_key(
             key::Key::C,
-            KeyMods { ctrl: true, ..Default::default() },
+            KeyMods {
+                ctrl: true,
+                ..Default::default()
+            },
             None,
             Some('c'),
             key::Action::Press,
@@ -1544,7 +1571,10 @@ mod tests {
 
         let encoded_with_ctrl_utf8 = term.encode_key(
             key::Key::C,
-            KeyMods { ctrl: true, ..Default::default() },
+            KeyMods {
+                ctrl: true,
+                ..Default::default()
+            },
             Some("\x03"),
             Some('c'),
             key::Action::Press,
@@ -1555,7 +1585,10 @@ mod tests {
         assert_eq!(
             term.encode_key(
                 key::Key::D,
-                KeyMods { ctrl: true, ..Default::default() },
+                KeyMods {
+                    ctrl: true,
+                    ..Default::default()
+                },
                 Some("\x04"),
                 Some('d'),
                 key::Action::Press,
@@ -1575,7 +1608,10 @@ mod tests {
         assert_eq!(
             term.encode_key(
                 key::Key::A,
-                KeyMods { shift: true, ..Default::default() },
+                KeyMods {
+                    shift: true,
+                    ..Default::default()
+                },
                 Some("A"),
                 Some('a'),
                 key::Action::Press,
@@ -1585,7 +1621,10 @@ mod tests {
         assert_eq!(
             term.encode_key(
                 key::Key::Digit1,
-                KeyMods { shift: true, ..Default::default() },
+                KeyMods {
+                    shift: true,
+                    ..Default::default()
+                },
                 Some("!"),
                 Some('1'),
                 key::Action::Press,
@@ -1614,17 +1653,38 @@ mod tests {
             .flatten()
             .collect();
         let reply_str = String::from_utf8_lossy(&replies);
-        assert!(reply_str.contains("\x1b_Gi=31;OK\x1b\\"), "missing Kitty OK reply: {reply_str:?}");
-        assert!(reply_str.contains("\x1b[6;18;9t"), "missing CSI 16t cell size reply: {reply_str:?}");
-        assert!(reply_str.contains("\x1b[?62;"), "missing DA1 reply: {reply_str:?}");
-        assert!(reply_str.contains("forn "), "missing XTVERSION reply: {reply_str:?}");
-        assert!(reply_str.contains("\x1b[?997;1n"), "missing dark color-scheme reply: {reply_str:?}");
+        assert!(
+            reply_str.contains("\x1b_Gi=31;OK\x1b\\"),
+            "missing Kitty OK reply: {reply_str:?}"
+        );
+        assert!(
+            reply_str.contains("\x1b[6;18;9t"),
+            "missing CSI 16t cell size reply: {reply_str:?}"
+        );
+        assert!(
+            reply_str.contains("\x1b[?62;"),
+            "missing DA1 reply: {reply_str:?}"
+        );
+        assert!(
+            reply_str.contains("forn "),
+            "missing XTVERSION reply: {reply_str:?}"
+        );
+        assert!(
+            reply_str.contains("\x1b[?997;1n"),
+            "missing dark color-scheme reply: {reply_str:?}"
+        );
 
         // Styled screen_text capture for buff.
         term.write_vt(b"\x1b[1;32mhello\x1b[0m world\r\n");
         let vt = term.screen_text(ScreenFormat::Vt, 1_048_576).unwrap();
-        assert!(vt.contains("hello") && vt.contains("world"), "vt capture: {vt:?}");
-        assert!(vt.contains("\x1b["), "expected SGR escape sequences in vt capture: {vt:?}");
+        assert!(
+            vt.contains("hello") && vt.contains("world"),
+            "vt capture: {vt:?}"
+        );
+        assert!(
+            vt.contains("\x1b["),
+            "expected SGR escape sequences in vt capture: {vt:?}"
+        );
 
         let plain = term.screen_text(ScreenFormat::Plain, 1_048_576).unwrap();
         assert!(plain.contains("hello world"));
@@ -1689,16 +1749,46 @@ mod tests {
         // Populate multiple rows and extract full initial frame.
         term.write_vt(b"\x1b[1;1HROW0-STATIC\x1b[6;1HROW5-BEFORE\x1b[15;1HROW14-STATIC");
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
-        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.text == CellText::Char('R')));
-        assert!(frame.cells.iter().any(|c| c.row == 5 && c.col == 5 && c.text == CellText::Char('B')));
-        assert!(frame.cells.iter().any(|c| c.row == 14 && c.col == 0 && c.text == CellText::Char('R')));
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 0 && c.col == 0 && c.text == CellText::Char('R'))
+        );
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 5 && c.col == 5 && c.text == CellText::Char('B'))
+        );
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 14 && c.col == 0 && c.text == CellText::Char('R'))
+        );
 
         // Update only row 5 (Partial dirty); row 0 & 14 must stay preserved via cached_rows.
         term.write_vt(b"\x1b[6;1HROW5-AFTER!");
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
-        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.text == CellText::Char('R')));
-        assert!(frame.cells.iter().any(|c| c.row == 5 && c.col == 5 && c.text == CellText::Char('A')));
-        assert!(frame.cells.iter().any(|c| c.row == 14 && c.col == 0 && c.text == CellText::Char('R')));
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 0 && c.col == 0 && c.text == CellText::Char('R'))
+        );
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 5 && c.col == 5 && c.text == CellText::Char('A'))
+        );
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 14 && c.col == 0 && c.text == CellText::Char('R'))
+        );
 
         // Clean again when no more VT writes occur.
         assert!(!term.extract_frame_into(true, &mut frame).unwrap());
@@ -1742,7 +1832,10 @@ mod tests {
             pad_y: 0,
             any_button_pressed: true,
         });
-        assert!(same_cell.is_empty(), "same-cell drag should be deduplicated: {same_cell:?}");
+        assert!(
+            same_cell.is_empty(),
+            "same-cell drag should be deduplicated: {same_cell:?}"
+        );
 
         // Dragging into cell (3, 1) with `button: Some(Left)` emits SGR drag code 32 (not hover 35).
         let drag = term.encode_mouse(MouseInput {
@@ -1799,18 +1892,36 @@ mod tests {
             })
         };
 
-        assert_eq!(encode_scroll(&mut term, mouse::Button::Four, KeyMods::default()), b"\x1b[<64;2;2M");
-        assert_eq!(encode_scroll(&mut term, mouse::Button::Five, KeyMods::default()), b"\x1b[<65;2;2M");
-        assert_eq!(encode_scroll(&mut term, mouse::Button::Six, KeyMods::default()), b"\x1b[<66;2;2M");
+        assert_eq!(
+            encode_scroll(&mut term, mouse::Button::Four, KeyMods::default()),
+            b"\x1b[<64;2;2M"
+        );
+        assert_eq!(
+            encode_scroll(&mut term, mouse::Button::Five, KeyMods::default()),
+            b"\x1b[<65;2;2M"
+        );
+        assert_eq!(
+            encode_scroll(&mut term, mouse::Button::Six, KeyMods::default()),
+            b"\x1b[<66;2;2M"
+        );
         // Repeated wheel press at the same cell must not be deduplicated by `track_last_cell`.
-        assert_eq!(encode_scroll(&mut term, mouse::Button::Six, KeyMods::default()), b"\x1b[<66;2;2M");
-        assert_eq!(encode_scroll(&mut term, mouse::Button::Seven, KeyMods::default()), b"\x1b[<67;2;2M");
+        assert_eq!(
+            encode_scroll(&mut term, mouse::Button::Six, KeyMods::default()),
+            b"\x1b[<66;2;2M"
+        );
+        assert_eq!(
+            encode_scroll(&mut term, mouse::Button::Seven, KeyMods::default()),
+            b"\x1b[<67;2;2M"
+        );
 
         let ctrl = KeyMods {
             ctrl: true,
             ..KeyMods::default()
         };
-        assert_eq!(encode_scroll(&mut term, mouse::Button::Six, ctrl), b"\x1b[<82;2;2M");
+        assert_eq!(
+            encode_scroll(&mut term, mouse::Button::Six, ctrl),
+            b"\x1b[<82;2;2M"
+        );
     }
 
     #[test]
@@ -1821,25 +1932,47 @@ mod tests {
         let mut frame = FrameData::default();
 
         // Enter alternate screen with a two-pane multiplexer layout separated by `│`.
-        term.write_vt(b"\x1b[?1049h\x1b[1;1Hleft-1 \xe2\x94\x82 right-1\x1b[2;1Hleft-2 \xe2\x94\x82 right-2");
+        term.write_vt(
+            b"\x1b[?1049h\x1b[1;1Hleft-1 \xe2\x94\x82 right-1\x1b[2;1Hleft-2 \xe2\x94\x82 right-2",
+        );
         assert!(term.is_alt_screen());
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
 
         // Rectangular selection over only the left pane (cols 0..=5, rows 0..=1).
         term.begin_selection(0, 0, true);
         term.update_selection(5, 1);
-        let rect_text = term.selected_text().expect("expected rectangular selection");
+        let rect_text = term
+            .selected_text()
+            .expect("expected rectangular selection");
         assert!(rect_text.contains("left-1") && rect_text.contains("left-2"));
-        assert!(!rect_text.contains("right-1"), "rect selection leaked across pane: {rect_text:?}");
+        assert!(
+            !rect_text.contains("right-1"),
+            "rect selection leaked across pane: {rect_text:?}"
+        );
 
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
-        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.selected));
-        assert!(!frame.cells.iter().any(|c| c.row == 0 && c.col == 10 && c.selected));
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 0 && c.col == 0 && c.selected)
+        );
+        assert!(
+            !frame
+                .cells
+                .iter()
+                .any(|c| c.row == 0 && c.col == 10 && c.selected)
+        );
 
         // An unrelated row update (e.g. a multiplexer status bar tick) preserves the selection.
         term.write_vt(b"\x1b[5;1Htick");
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
-        assert!(frame.cells.iter().any(|c| c.row == 0 && c.col == 0 && c.selected));
+        assert!(
+            frame
+                .cells
+                .iter()
+                .any(|c| c.row == 0 && c.col == 0 && c.selected)
+        );
 
         // Clearing the selection (or overwriting a selected row) clears highlights cleanly
         // with no stale `selected = true` cells remaining in `cached_rows`.
@@ -1848,7 +1981,10 @@ mod tests {
             term.clear_selection();
         }
         assert!(term.extract_frame_into(true, &mut frame).unwrap());
-        assert!(!frame.cells.iter().any(|c| c.selected), "stale selection highlight remained");
+        assert!(
+            !frame.cells.iter().any(|c| c.selected),
+            "stale selection highlight remained"
+        );
     }
 
     #[test]
@@ -1879,11 +2015,25 @@ mod tests {
         assert!(term.can_scroll_down());
         term.update_selection(0, 0);
 
-        let text = term.selected_text().expect("expected cross-scrollback selection");
-        assert!(text.contains("line-15"), "missing top history line: {text:?}");
-        assert!(text.contains("line-30"), "missing mid boundary line: {text:?}");
-        assert!(text.contains("line-38"), "missing anchored bottom line: {text:?}");
-        assert!(!text.contains("line-39"), "over-selected past anchor: {text:?}");
+        let text = term
+            .selected_text()
+            .expect("expected cross-scrollback selection");
+        assert!(
+            text.contains("line-15"),
+            "missing top history line: {text:?}"
+        );
+        assert!(
+            text.contains("line-30"),
+            "missing mid boundary line: {text:?}"
+        );
+        assert!(
+            text.contains("line-38"),
+            "missing anchored bottom line: {text:?}"
+        );
+        assert!(
+            !text.contains("line-39"),
+            "over-selected past anchor: {text:?}"
+        );
 
         // Releasing the drag keeps the committed selection intact while dropping the tracked pin.
         term.end_selection_drag();
@@ -1893,7 +2043,16 @@ mod tests {
 
     #[test]
     fn zero_kitty_limit_disables_graphics() {
-        let term = Term::new(20, 10, 8, 16, &ColorConfig::default(), CursorShape::Block, 0).unwrap();
+        let term = Term::new(
+            20,
+            10,
+            8,
+            16,
+            &ColorConfig::default(),
+            CursorShape::Block,
+            0,
+        )
+        .unwrap();
         assert_eq!(term.terminal.kitty_image_storage_limit().unwrap(), 0);
     }
 
@@ -1903,9 +2062,18 @@ mod tests {
         let mut term = Term::new(20, 10, 8, 16, &colors, CursorShape::Block, 64 * 1024 * 1024)
             .expect("terminal init");
         assert!(!term.terminal.is_kitty_image_from_file_allowed().unwrap());
-        assert!(!term.terminal.is_kitty_image_from_shared_mem_allowed().unwrap());
+        assert!(
+            !term
+                .terminal
+                .is_kitty_image_from_shared_mem_allowed()
+                .unwrap()
+        );
         term.set_image_sources(true, true).unwrap();
-        assert!(term.terminal.is_kitty_image_from_shared_mem_allowed().unwrap());
+        assert!(
+            term.terminal
+                .is_kitty_image_from_shared_mem_allowed()
+                .unwrap()
+        );
         assert!(term.terminal.is_kitty_image_from_file_allowed().unwrap());
 
         let mut frame = FrameData::default();
@@ -1931,14 +2099,19 @@ mod tests {
     #[test]
     fn styled_underlines_preserve_rgb_palette_and_reset() {
         let mut term = test_term(CursorShape::Block);
-        term.write_vt(b"\x1b[4:3;58:2::11:22:33mA\x1b[4:2;58:5:1mB\x1b[4:4;59mC\x1b[4:5mD\x1b[24mE");
+        term.write_vt(
+            b"\x1b[4:3;58:2::11:22:33mA\x1b[4:2;58:5:1mB\x1b[4:4;59mC\x1b[4:5mD\x1b[24mE",
+        );
         let mut frame = FrameData::default();
         term.extract_frame_into(true, &mut frame).unwrap();
         let flags = |i: usize| frame.cells[i].flags;
         assert_eq!(flags(0).underline, Some(Underline::Curly));
         assert_eq!(flags(0).underline_color, Some(Rgb::new(11, 22, 33)));
         assert_eq!(flags(1).underline, Some(Underline::Double));
-        assert_eq!(flags(1).underline_color, Some(ColorConfig::default().palette[1]));
+        assert_eq!(
+            flags(1).underline_color,
+            Some(ColorConfig::default().palette[1])
+        );
         assert_eq!(flags(2).underline, Some(Underline::Dotted));
         assert_eq!(flags(2).underline_color, None);
         assert_eq!(flags(3).underline, Some(Underline::Dashed));
@@ -1993,20 +2166,29 @@ mod tests {
         term.write_vt(b"\x1b_Ga=a,i=5,r=1,z=100,q=2\x1b\\");
         term.write_vt(b"\x1b_Ga=a,i=5,s=3,v=1,q=2\x1b\\");
 
-        let due = term.tick_image_animations(1_000).expect("animation is playing");
+        let due = term
+            .tick_image_animations(1_000)
+            .expect("animation is playing");
         let first = term.extract_frame(true).unwrap().unwrap();
         assert_eq!(first.new_image_pixels[0].rgba, [255, 0, 0, 255]);
         assert!(due > 1_000);
 
         assert!(term.tick_image_animations(due).is_some());
-        let second = term.extract_frame(true).unwrap().expect("new frame is drawn");
+        let second = term
+            .extract_frame(true)
+            .unwrap()
+            .expect("new frame is drawn");
         assert_eq!(second.new_image_pixels[0].rgba, [0, 0, 255, 255]);
     }
 
     #[test]
     fn unshifted_codepoint_only_changes_kitty_protocol_encoding() {
         let mut term = test_term(CursorShape::Block);
-        let mods = KeyMods { ctrl: true, shift: true, ..Default::default() };
+        let mods = KeyMods {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
         let encode = |term: &mut Term, cp| {
             term.encode_key(key::Key::A, mods, None, Some(cp), key::Action::Press)
         };

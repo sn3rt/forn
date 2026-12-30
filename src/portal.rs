@@ -134,7 +134,9 @@ mod tests {
             Some(DesktopColorScheme::Dark)
         );
         assert_eq!(
-            parse_portal_scheme("SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 2>)"),
+            parse_portal_scheme(
+                "SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 2>)"
+            ),
             Some(DesktopColorScheme::Light)
         );
         assert_eq!(parse_portal_scheme("(<uint32 0>,)"), None);

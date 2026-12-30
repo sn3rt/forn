@@ -514,8 +514,7 @@ impl FontAtlas {
                         y_offset: 0.0,
                     });
                 }
-            } else if let Some((face_idx, _)) = self.resolve_face_for_char(first_ch, bold, italic)
-            {
+            } else if let Some((face_idx, _)) = self.resolve_face_for_char(first_ch, bold, italic) {
                 // Multi-codepoint grapheme cluster (combining mark or ZWJ emoji): shape it with swash.
                 let mut raw: Vec<(u16, f32, f32, f32)> = Vec::new();
                 if let Some(font) = self.faces[face_idx].as_font_ref() {
@@ -815,11 +814,9 @@ fn render_glyph(
     };
     let adjust_alpha = |a: u8| -> u8 {
         match inv_gamma {
-            Some(ig) if a > 0 && a < 255 => {
-                (((a as f32 / 255.0).powf(ig)) * 255.0)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            }
+            Some(ig) if a > 0 && a < 255 => (((a as f32 / 255.0).powf(ig)) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8,
             _ => a,
         }
     };
@@ -843,7 +840,14 @@ fn render_glyph(
         }
     };
 
-    Some((rgba, w, h, image.placement.left, image.placement.top, is_color))
+    Some((
+        rgba,
+        w,
+        h,
+        image.placement.left,
+        image.placement.top,
+        is_color,
+    ))
 }
 
 #[cfg(test)]

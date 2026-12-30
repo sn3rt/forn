@@ -231,7 +231,12 @@ impl HelpOverlay {
                     existing.1 = shortcut;
                 }
             } else {
-                grouped.push((action.sort_order(), shortcut, action.label(), action.clone()));
+                grouped.push((
+                    action.sort_order(),
+                    shortcut,
+                    action.label(),
+                    action.clone(),
+                ));
             }
         }
 
@@ -460,10 +465,17 @@ pub fn extract_hints(lines: &[String]) -> Vec<Hint> {
                 continue;
             }
             let col_start = (start_i + trim_l) as u16;
-            let col_end = col_start.saturating_add(trimmed.chars().count().saturating_sub(1) as u16);
+            let col_end =
+                col_start.saturating_add(trimmed.chars().count().saturating_sub(1) as u16);
 
             if let Some(kind) = classify_token(trimmed) {
-                raw.push((row_idx as u16, col_start, col_end, trimmed.to_string(), kind));
+                raw.push((
+                    row_idx as u16,
+                    col_start,
+                    col_end,
+                    trimmed.to_string(),
+                    kind,
+                ));
             }
         }
     }
@@ -550,9 +562,9 @@ pub fn open_url(url: &str) {
 /// Shell-escape a dropped file path cleanly for insertion into the PTY.
 pub fn shell_escape_path(path: &str) -> String {
     if !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':'))
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+        })
     {
         return path.to_string();
     }
@@ -567,10 +579,9 @@ pub fn parse_uri_list(raw: &str) -> Vec<String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|line| {
             let rest = line.strip_prefix("file://")?;
-            let path = rest.strip_prefix("localhost/").map_or_else(
-                || rest.strip_prefix('/'),
-                Some,
-            )?;
+            let path = rest
+                .strip_prefix("localhost/")
+                .map_or_else(|| rest.strip_prefix('/'), Some)?;
             let mut bytes = path.bytes();
             let mut out = vec![b'/'];
             while let Some(b) = bytes.next() {
@@ -611,7 +622,8 @@ mod tests {
 
     #[test]
     fn parses_uri_list_and_shell_escapes_paths() {
-        let uris = parse_uri_list("# comment\r\nfile:///home/user/my%20file.png\r\nfile:///tmp/a.txt\r\n");
+        let uris =
+            parse_uri_list("# comment\r\nfile:///home/user/my%20file.png\r\nfile:///tmp/a.txt\r\n");
         assert_eq!(uris, vec!["/home/user/my file.png", "/tmp/a.txt"]);
         assert_eq!(shell_escape_path("/tmp/a.txt"), "/tmp/a.txt");
         assert_eq!(
@@ -622,8 +634,14 @@ mod tests {
 
     #[test]
     fn rejects_remote_malformed_and_control_character_drops() {
-        for bad in ["file://other/tmp/a", "https://example.org", "file:///a%0Ab",
-                    "file:///a%1B", "file:///%FF", "file:///truncated%"] {
+        for bad in [
+            "file://other/tmp/a",
+            "https://example.org",
+            "file:///a%0Ab",
+            "file:///a%1B",
+            "file:///%FF",
+            "file:///truncated%",
+        ] {
             assert!(parse_uri_list(&format!("file:///ok\n{bad}")).is_empty());
         }
         assert_eq!(parse_uri_list("file://localhost/tmp/a%27b"), ["/tmp/a'b"]);
@@ -689,9 +707,21 @@ mod tests {
         assert_eq!(help_rows[0].shortcut, "Ctrl+Shift+?");
 
         // Smart actions and mouse gesture tips are present.
-        assert!(help.entries.iter().any(|e| e.action == Some(Action::HintMode)));
-        assert!(help.entries.iter().any(|e| e.action == Some(Action::CopyLastOutput)));
-        assert!(help.entries.iter().any(|e| e.action.is_none() && e.shortcut == "Shift+Drag"));
+        assert!(
+            help.entries
+                .iter()
+                .any(|e| e.action == Some(Action::HintMode))
+        );
+        assert!(
+            help.entries
+                .iter()
+                .any(|e| e.action == Some(Action::CopyLastOutput))
+        );
+        assert!(
+            help.entries
+                .iter()
+                .any(|e| e.action.is_none() && e.shortcut == "Shift+Drag")
+        );
 
         // Confirming an executable row closes the overlay and returns the action.
         let act = help.confirm();

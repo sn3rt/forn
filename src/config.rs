@@ -19,12 +19,12 @@ impl Rgb {
         if hex.len() != 6 {
             return Err(format!("invalid hex color '{s}' (expected #RRGGBB)"));
         }
-        let r = u8::from_str_radix(&hex[0..2], 16)
-            .map_err(|_| format!("invalid hex color '{s}'"))?;
-        let g = u8::from_str_radix(&hex[2..4], 16)
-            .map_err(|_| format!("invalid hex color '{s}'"))?;
-        let b = u8::from_str_radix(&hex[4..6], 16)
-            .map_err(|_| format!("invalid hex color '{s}'"))?;
+        let r =
+            u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("invalid hex color '{s}'"))?;
+        let g =
+            u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("invalid hex color '{s}'"))?;
+        let b =
+            u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("invalid hex color '{s}'"))?;
         Ok(Self { r, g, b })
     }
 
@@ -667,7 +667,10 @@ mod tests {
 
     #[test]
     fn parses_hex_colors() {
-        assert_eq!(Rgb::parse_hex("#1a1b26").unwrap(), Rgb::new(0x1a, 0x1b, 0x26));
+        assert_eq!(
+            Rgb::parse_hex("#1a1b26").unwrap(),
+            Rgb::new(0x1a, 0x1b, 0x26)
+        );
         assert_eq!(Rgb::parse_hex("ff0080").unwrap(), Rgb::new(255, 0, 128));
         assert!(Rgb::parse_hex("#fff").is_err());
         assert!(Rgb::parse_hex("#zzzzzz").is_err());

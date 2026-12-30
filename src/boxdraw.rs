@@ -244,7 +244,9 @@ fn draw_v_dash(c: &mut Canvas, m: &Metrics, dashes: i32, heavy: bool) -> bool {
 fn draw_arc_corner(c: &mut Canvas, m: &Metrics, go_right: bool, go_down: bool) -> bool {
     let cx = m.cx as f32 + m.light as f32 * 0.5;
     let cy = m.cy as f32 + m.light as f32 * 0.5;
-    let r = (cx.min(m.w as f32 - cx)).min(cy.min(m.h as f32 - cy)).max(1.5);
+    let r = (cx.min(m.w as f32 - cx))
+        .min(cy.min(m.h as f32 - cy))
+        .max(1.5);
     let half = m.light as f32 * 0.5;
 
     // Arc center sits diagonally inward from (cx, cy) by radius r.
@@ -266,13 +268,21 @@ fn draw_arc_corner(c: &mut Canvas, m: &Metrics, go_right: bool, go_down: bool) -
     // Quarter-circle arc via exact SDF distance.
     for y in 0..m.h {
         let py = y as f32 + 0.5;
-        let in_y = if go_down { py <= acy + 0.5 } else { py >= acy - 0.5 };
+        let in_y = if go_down {
+            py <= acy + 0.5
+        } else {
+            py >= acy - 0.5
+        };
         if !in_y {
             continue;
         }
         for x in 0..m.w {
             let px = x as f32 + 0.5;
-            let in_x = if go_right { px <= acx + 0.5 } else { px >= acx - 0.5 };
+            let in_x = if go_right {
+                px <= acx + 0.5
+            } else {
+                px >= acx - 0.5
+            };
             if !in_x {
                 continue;
             }
@@ -660,14 +670,18 @@ mod tests {
         // Double horizontal bar touches left (x=0) and right (x=w-1) with two distinct lines
         let dh = rasterize('═', w, h).unwrap();
         let left_lit: Vec<u32> = (0..h).filter(|&y| alpha_at(&dh, w, 0, y) == 255).collect();
-        let right_lit: Vec<u32> = (0..h).filter(|&y| alpha_at(&dh, w, w - 1, y) == 255).collect();
+        let right_lit: Vec<u32> = (0..h)
+            .filter(|&y| alpha_at(&dh, w, w - 1, y) == 255)
+            .collect();
         assert_eq!(left_lit, right_lit);
         assert!(left_lit.len() >= 2);
         // Must have an unlit gap between the two double strokes
         assert!(left_lit.windows(2).any(|pair| pair[1] > pair[0] + 1));
 
         // Double corners & junctions used by hexe all rasterize cleanly
-        for ch in ['╔', '╗', '╚', '╝', '═', '║', '╠', '╣', '╦', '╩', '╬', '╭', '╮', '╯', '╰'] {
+        for ch in [
+            '╔', '╗', '╚', '╝', '═', '║', '╠', '╣', '╦', '╩', '╬', '╭', '╮', '╯', '╰',
+        ] {
             let buf = rasterize(ch, w, h).expect("box char must rasterize");
             assert_eq!(buf.len(), (w * h * 4) as usize);
             assert!(buf.iter().skip(3).step_by(4).any(|&a| a > 0));

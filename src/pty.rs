@@ -58,13 +58,12 @@ impl Pty {
         let mut c_args: Vec<CString> = Vec::with_capacity(argv.len() + 1);
         c_args.push(c_program.clone());
         for arg in &argv {
-            c_args.push(
-                CString::new(arg.as_str())
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in shell arg"))?,
-            );
+            c_args
+                .push(CString::new(arg.as_str()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in shell arg")
+                })?);
         }
-        let mut c_argv_ptrs: Vec<*const libc::c_char> =
-            c_args.iter().map(|s| s.as_ptr()).collect();
+        let mut c_argv_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_argv_ptrs.push(std::ptr::null());
 
         let c_cwd = shell
@@ -171,13 +170,7 @@ impl Pty {
     /// Non-blocking read from the PTY master into `buf`.
     /// Returns `Ok(0)` on `WouldBlock`, `Err(UnexpectedEof)` on hangup/EIO.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = unsafe {
-            libc::read(
-                self.master.as_raw_fd(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-            )
-        };
+        let n = unsafe { libc::read(self.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
             Ok(n as usize)
         } else if n == 0 {
@@ -209,9 +202,8 @@ impl Pty {
         while !self.write_buf.is_empty() {
             let (front, _) = self.write_buf.as_slices();
             // SAFETY: front is a valid contiguous slice for the duration of write.
-            let n = unsafe {
-                libc::write(self.master.as_raw_fd(), front.as_ptr().cast(), front.len())
-            };
+            let n =
+                unsafe { libc::write(self.master.as_raw_fd(), front.as_ptr().cast(), front.len()) };
             if n > 0 {
                 self.write_buf.drain(..n as usize);
             } else {
@@ -221,7 +213,11 @@ impl Pty {
                 }
                 // A failed write must not keep the retry timer active forever.
                 self.write_buf.clear();
-                return Err(if n == 0 { io::ErrorKind::WriteZero.into() } else { err });
+                return Err(if n == 0 {
+                    io::ErrorKind::WriteZero.into()
+                } else {
+                    err
+                });
             }
         }
         Ok(())
@@ -346,11 +342,7 @@ fn terminfo_exists(name: &str) -> bool {
         return false;
     };
     let hex = format!("{:x}", first as u32);
-    let dirs = [
-        "/usr/share/terminfo",
-        "/lib/terminfo",
-        "/etc/terminfo",
-    ];
+    let dirs = ["/usr/share/terminfo", "/lib/terminfo", "/etc/terminfo"];
     for base in dirs {
         let p1 = Path::new(base).join(first.to_string()).join(name);
         let p2 = Path::new(base).join(&hex).join(name);
@@ -427,6 +419,9 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(exited.is_some(), "cat did not exit after receiving 0x03 (Ctrl+C)");
+        assert!(
+            exited.is_some(),
+            "cat did not exit after receiving 0x03 (Ctrl+C)"
+        );
     }
 }

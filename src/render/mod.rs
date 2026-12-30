@@ -154,7 +154,9 @@ fn push_underline(
 ) {
     use libghostty_vt::style::Underline;
     let Some(style) = flags.underline else { return };
-    let color = flags.underline_color.map_or(foreground, |c| c.to_f32_rgba(foreground[3]));
+    let color = flags
+        .underline_color
+        .map_or(foreground, |c| c.to_f32_rgba(foreground[3]));
     let stroke = (height * 0.06).round().max(1.0);
     let extent = match style {
         Underline::Double | Underline::Curly => 3.0 * stroke,
@@ -180,7 +182,11 @@ fn push_underline(
             }
         }
         Underline::Dotted | Underline::Dashed => {
-            let dash = if style == Underline::Dotted { stroke } else { 4.0 * stroke };
+            let dash = if style == Underline::Dotted {
+                stroke
+            } else {
+                4.0 * stroke
+            };
             let period = dash + stroke * 2.0;
             // Keep the pattern aligned across cells and shaping runs.
             let mut dx = -(x % period);
@@ -196,7 +202,14 @@ fn push_underline(
 }
 
 #[inline]
-fn push_bg_rect(buf: &mut GpuInstanceBuf<RectInstance>, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+fn push_bg_rect(
+    buf: &mut GpuInstanceBuf<RectInstance>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+) {
     if let Some(last) = buf.cpu.last_mut()
         && (last.pos[1] - y).abs() < 0.25
         && (last.size[1] - h).abs() < 0.25
@@ -1043,10 +1056,8 @@ impl Renderer {
             }],
         });
 
-        let (offscreen_tex, offscreen_view, offscreen_bg) = self.create_offscreen_target(
-            self.surface_config.width,
-            self.surface_config.height,
-        );
+        let (offscreen_tex, offscreen_view, offscreen_bg) =
+            self.create_offscreen_target(self.surface_config.width, self.surface_config.height);
 
         self.post = Some(PostProcessState {
             pipeline,
@@ -1211,7 +1222,14 @@ impl Renderer {
             }
 
             if cell.selected {
-                push_bg_rect(&mut self.bg_buf, x, y, cell_span, ch, colors.selection_bg.to_f32_rgba(1.0));
+                push_bg_rect(
+                    &mut self.bg_buf,
+                    x,
+                    y,
+                    cell_span,
+                    ch,
+                    colors.selection_bg.to_f32_rgba(1.0),
+                );
             } else if let Some(bg) = cell.bg {
                 push_bg_rect(&mut self.bg_buf, x, y, cell_span, ch, bg.to_f32_rgba(1.0));
             }
@@ -1224,7 +1242,13 @@ impl Renderer {
             let fg_alpha = if cell.flags.faint { 0.65 } else { 1.0 };
             let fg_rgba = fg_rgb.to_f32_rgba(fg_alpha);
 
-            push_underline(&mut self.fg_buf, cell.flags, [x, y, cell_span, ch], baseline, fg_rgba);
+            push_underline(
+                &mut self.fg_buf,
+                cell.flags,
+                [x, y, cell_span, ch],
+                baseline,
+                fg_rgba,
+            );
             if cell.flags.strikethrough {
                 let sy = y + ch * 0.5;
                 self.fg_buf.push(RectInstance {
@@ -1250,7 +1274,10 @@ impl Renderer {
             };
 
             // Procedural box-drawing cells always go through exact single-cell rasterization.
-            if box_drawing && matches!(cell.text, CellText::Char(_)) && boxdraw::is_box_drawing(first_ch) {
+            if box_drawing
+                && matches!(cell.text, CellText::Char(_))
+                && boxdraw::is_box_drawing(first_ch)
+            {
                 if let Some(g) = atlas.get_or_rasterize(GlyphKey {
                     ch: first_ch,
                     bold: cell.flags.bold,
@@ -1308,11 +1335,24 @@ impl Renderer {
                         let x2 = pad_x + c2.col as f32 * cw;
                         let span2 = cw * c2.width_cells as f32;
                         if c2.selected {
-                            push_bg_rect(&mut self.bg_buf, x2, y, span2, ch, colors.selection_bg.to_f32_rgba(1.0));
+                            push_bg_rect(
+                                &mut self.bg_buf,
+                                x2,
+                                y,
+                                span2,
+                                ch,
+                                colors.selection_bg.to_f32_rgba(1.0),
+                            );
                         } else if let Some(bg2) = c2.bg {
                             push_bg_rect(&mut self.bg_buf, x2, y, span2, ch, bg2.to_f32_rgba(1.0));
                         }
-                        push_underline(&mut self.fg_buf, c2.flags, [x2, y, span2, ch], baseline, fg_rgba);
+                        push_underline(
+                            &mut self.fg_buf,
+                            c2.flags,
+                            [x2, y, span2, ch],
+                            baseline,
+                            fg_rgba,
+                        );
                         if c2.flags.strikethrough {
                             let sy = y + ch * 0.5;
                             self.fg_buf.push(RectInstance {
@@ -1355,7 +1395,10 @@ impl Renderer {
                     {
                         let cx = pad_x + c.col as f32 * cw;
                         self.glyph_buf.push(GlyphInstance {
-                            pos: [(cx + g.left as f32).round(), (y + baseline - g.top as f32).round()],
+                            pos: [
+                                (cx + g.left as f32).round(),
+                                (y + baseline - g.top as f32).round(),
+                            ],
                             size: [g.width as f32, g.height as f32],
                             uv_pos: [g.x as f32 * inv, g.y as f32 * inv],
                             uv_size: [g.width as f32 * inv, g.height as f32 * inv],
@@ -1380,7 +1423,8 @@ impl Renderer {
                 let shaped = atlas.shape_run(&refs, &run_widths, run_bold, run_italic);
                 let run_x0 = pad_x + run_start_col as f32 * cw;
                 for sg in shaped {
-                    let gx = (run_x0 + sg.col_offset * cw + sg.x_offset + sg.glyph.left as f32).round();
+                    let gx =
+                        (run_x0 + sg.col_offset * cw + sg.x_offset + sg.glyph.left as f32).round();
                     let gy = (y + baseline + sg.y_offset - sg.glyph.top as f32).round();
                     self.glyph_buf.push(GlyphInstance {
                         pos: [gx, gy],
@@ -1481,10 +1525,7 @@ impl Renderer {
                     }
                 }
                 (CursorShape::Block, false) => {
-                    if animate_cursor
-                        && overlays.animations.cursor.smear
-                        && vx.hypot(vy) > 1.0
-                    {
+                    if animate_cursor && overlays.animations.cursor.smear && vx.hypot(vy) > 1.0 {
                         let quad = overlays
                             .animations
                             .cursor
@@ -1507,17 +1548,30 @@ impl Renderer {
                 }
                 (CursorShape::Block, true) => {
                     let t = 1.5_f32.max(cw * 0.12);
-                    self.fg_buf.push(RectInstance { pos: [rx, ry], size: [cw, t], color: cur_color });
-                    self.fg_buf.push(RectInstance { pos: [rx, ry + ch - t], size: [cw, t], color: cur_color });
-                    self.fg_buf.push(RectInstance { pos: [rx, ry], size: [t, ch], color: cur_color });
-                    self.fg_buf.push(RectInstance { pos: [rx + cw - t, ry], size: [t, ch], color: cur_color });
+                    self.fg_buf.push(RectInstance {
+                        pos: [rx, ry],
+                        size: [cw, t],
+                        color: cur_color,
+                    });
+                    self.fg_buf.push(RectInstance {
+                        pos: [rx, ry + ch - t],
+                        size: [cw, t],
+                        color: cur_color,
+                    });
+                    self.fg_buf.push(RectInstance {
+                        pos: [rx, ry],
+                        size: [t, ch],
+                        color: cur_color,
+                    });
+                    self.fg_buf.push(RectInstance {
+                        pos: [rx + cw - t, ry],
+                        size: [t, ch],
+                        color: cur_color,
+                    });
                 }
                 (CursorShape::Bar, _) => {
                     let t = 2.0_f32.max(cw * 0.15);
-                    if animate_cursor
-                        && overlays.animations.cursor.smear
-                        && vx.hypot(vy) > 1.0
-                    {
+                    if animate_cursor && overlays.animations.cursor.smear && vx.hypot(vy) > 1.0 {
                         let quad = overlays
                             .animations
                             .cursor
@@ -1625,7 +1679,10 @@ impl Renderer {
                         Rgb::new(0x15, 0x16, 0x1e).to_f32_rgba(1.0)
                     };
                     self.ov_glyph_buf.push(GlyphInstance {
-                        pos: [hx + ci as f32 * cw + g.left as f32, hy + baseline - g.top as f32],
+                        pos: [
+                            hx + ci as f32 * cw + g.left as f32,
+                            hy + baseline - g.top as f32,
+                        ],
                         size: [g.width as f32, g.height as f32],
                         uv_pos: [g.x as f32 * inv, g.y as f32 * inv],
                         uv_size: [g.width as f32 * inv, g.height as f32 * inv],
@@ -1786,7 +1843,13 @@ impl Renderer {
                 } else {
                     Rgb::new(0x7a, 0xa2, 0xf7).to_f32_rgba(1.0)
                 };
-                draw_text(&key_badge, layout.card_x + layout.pad_x, text_y, badge_col, true);
+                draw_text(
+                    &key_badge,
+                    layout.card_x + layout.pad_x,
+                    text_y,
+                    badge_col,
+                    true,
+                );
 
                 let label_col = if selected {
                     Rgb::new(0xff, 0xff, 0xff).to_f32_rgba(1.0)
@@ -1951,7 +2014,13 @@ impl Renderer {
                 } else {
                     Rgb::new(0x7d, 0xcf, 0xff).to_f32_rgba(0.9)
                 };
-                draw_text(&entry.shortcut, layout.card_x + layout.pad_x, text_y, key_col, true);
+                draw_text(
+                    &entry.shortcut,
+                    layout.card_x + layout.pad_x,
+                    text_y,
+                    key_col,
+                    true,
+                );
 
                 let label_col = if selected {
                     Rgb::new(0xff, 0xff, 0xff).to_f32_rgba(1.0)
@@ -1961,7 +2030,11 @@ impl Renderer {
                     Rgb::new(0xa9, 0xb1, 0xd6).to_f32_rgba(0.88)
                 };
                 let label_str = if entry.label.chars().count() > max_label_chars {
-                    let mut s: String = entry.label.chars().take(max_label_chars.saturating_sub(1)).collect();
+                    let mut s: String = entry
+                        .label
+                        .chars()
+                        .take(max_label_chars.saturating_sub(1))
+                        .collect();
                     s.push('…');
                     s
                 } else {
@@ -1993,10 +2066,26 @@ impl Renderer {
                 size: [win_w, win_h],
                 color: tint,
             });
-            self.ov_rect_buf.push(RectInstance { pos: [0.0, 0.0], size: [win_w, border], color: accent });
-            self.ov_rect_buf.push(RectInstance { pos: [0.0, win_h - border], size: [win_w, border], color: accent });
-            self.ov_rect_buf.push(RectInstance { pos: [0.0, border], size: [border, (win_h - border * 2.0).max(0.0)], color: accent });
-            self.ov_rect_buf.push(RectInstance { pos: [win_w - border, border], size: [border, (win_h - border * 2.0).max(0.0)], color: accent });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [0.0, 0.0],
+                size: [win_w, border],
+                color: accent,
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [0.0, win_h - border],
+                size: [win_w, border],
+                color: accent,
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [0.0, border],
+                size: [border, (win_h - border * 2.0).max(0.0)],
+                color: accent,
+            });
+            self.ov_rect_buf.push(RectInstance {
+                pos: [win_w - border, border],
+                size: [border, (win_h - border * 2.0).max(0.0)],
+                color: accent,
+            });
         }
 
         // Flush glyph atlas clear (in 128-row strips to avoid 16 MiB temp spike) & new glyph uploads.
@@ -2010,7 +2099,11 @@ impl Renderer {
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.atlas_texture,
                         mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: y_off, z: 0 },
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: y_off,
+                            z: 0,
+                        },
                         aspect: wgpu::TextureAspect::All,
                     },
                     &zeros[..(ATLAS_SIZE * h * 4) as usize],
@@ -2069,8 +2162,16 @@ impl Renderer {
                 };
                 let iw = gpu.width.max(1) as f32;
                 let ih = gpu.height.max(1) as f32;
-                let sw = if p.source_width > 0 { p.source_width as f32 } else { iw };
-                let sh = if p.source_height > 0 { p.source_height as f32 } else { ih };
+                let sw = if p.source_width > 0 {
+                    p.source_width as f32
+                } else {
+                    iw
+                };
+                let sh = if p.source_height > 0 {
+                    p.source_height as f32
+                } else {
+                    ih
+                };
                 let idx = self.img_buf.len();
                 self.img_buf.push(ImageInstance {
                     pos: [

@@ -186,7 +186,10 @@ impl LuaHost {
                             .exec()
                         {
                             if strict_plugins {
-                                return Err(format!("plugin '{}' failed to load: {err}", plugin.display()));
+                                return Err(format!(
+                                    "plugin '{}' failed to load: {err}",
+                                    plugin.display()
+                                ));
                             }
                             eprintln!(
                                 "forn: plugin '{}' failed to load (continuing):\n{err}",
@@ -196,7 +199,10 @@ impl LuaHost {
                     }
                     Err(err) => {
                         if strict_plugins {
-                            return Err(format!("failed to read plugin '{}': {err}", plugin.display()));
+                            return Err(format!(
+                                "failed to read plugin '{}': {err}",
+                                plugin.display()
+                            ));
                         }
                         eprintln!(
                             "forn: failed to read plugin '{}' (continuing): {err}",
@@ -396,12 +402,7 @@ impl LuaHost {
 
     /// Fire `forn.on.drop` decision handlers
     /// (`ev = { paths = {...}, alt_screen = bool, cwd = "...", ctrl/shift/alt/super = bool }`).
-    pub fn fire_drop(
-        &self,
-        paths: &[String],
-        alt_screen: bool,
-        mods: KeyMods,
-    ) -> KeyHookResult {
+    pub fn fire_drop(&self, paths: &[String], alt_screen: bool, mods: KeyMods) -> KeyHookResult {
         let Ok(handlers) = self.event_list("drop") else {
             return KeyHookResult::PassThrough;
         };
@@ -684,7 +685,10 @@ impl UserData for StreamHandle {
             let Some(ref mut stream) = *guard else {
                 return Ok((false, Some("stream closed".to_string())));
             };
-            match stream.write_all(&bytes.as_bytes()).and_then(|_| stream.flush()) {
+            match stream
+                .write_all(&bytes.as_bytes())
+                .and_then(|_| stream.flush())
+            {
                 Ok(()) => Ok((true, None)),
                 Err(e) => Ok((false, Some(e.to_string()))),
             }
@@ -1019,7 +1023,10 @@ fn lua_to_json(val: Value, depth: usize) -> Result<JsonValue, String> {
                 Ok(JsonValue::Object(map))
             }
         }
-        other => Err(format!("cannot encode Lua value of type {:?}", other.type_name())),
+        other => Err(format!(
+            "cannot encode Lua value of type {:?}",
+            other.type_name()
+        )),
     }
 }
 
@@ -1083,7 +1090,9 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
                         let family: String = entry
                             .get("family")
                             .map_err(|_| "symbol_map entry requires 'family'".to_string())?;
-                        if let Some(range) = entry.get::<Option<String>>("range").map_err(fmt_err)? {
+                        if let Some(range) =
+                            entry.get::<Option<String>>("range").map_err(fmt_err)?
+                        {
                             rules.push(SymbolMapRule::parse_range(&range, family)?);
                         } else if let (Some(from), Some(to)) = (
                             entry.get::<Option<u32>>("from").map_err(fmt_err)?,
@@ -1130,7 +1139,11 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
                 _ => return Err(format!("forn.security.{name} must be a boolean")),
             }
         }
-        cfg.security.osc52_write = match sec.get::<Option<String>>("osc52_write").map_err(fmt_err)?.as_deref() {
+        cfg.security.osc52_write = match sec
+            .get::<Option<String>>("osc52_write")
+            .map_err(fmt_err)?
+            .as_deref()
+        {
             None | Some("ask") => ClipboardPolicy::Ask,
             Some("deny") => ClipboardPolicy::Deny,
             Some("allow") => ClipboardPolicy::Allow,
@@ -1565,7 +1578,10 @@ forn.keys["ctrl+shift+x"] = forn.action.send_text("hello")
         assert_eq!(cfg.scrollback, 25_000);
 
         // Unbound default was removed; new & after/plugin bindings exist.
-        assert!(!cfg.keys.contains_key(&KeyCombo::parse("ctrl+shift+0").unwrap()));
+        assert!(
+            !cfg.keys
+                .contains_key(&KeyCombo::parse("ctrl+shift+0").unwrap())
+        );
         assert_eq!(
             cfg.keys.get(&KeyCombo::parse("ctrl+shift+q").unwrap()),
             Some(&Action::Quit)
@@ -1595,19 +1611,25 @@ forn.keys["ctrl+shift+x"] = forn.action.send_text("hello")
             panic!("expected LuaCallback");
         }
         let cmds = host.drain_live_commands();
-        assert!(matches!(cmds.as_slice(), [LiveCommand::SetFontSize(sz)] if (*sz - 16.0).abs() < 0.01));
+        assert!(
+            matches!(cmds.as_slice(), [LiveCommand::SetFontSize(sz)] if (*sz - 16.0).abs() < 0.01)
+        );
 
         fs::write(tmp.join("plugin/broken.lua"), "error('broken plugin')").unwrap();
         assert!(LuaHost::load(Some(&init), false).is_ok());
-        let err = LuaHost::load_with_policy(Some(&init), false, true).err().unwrap();
+        let err = LuaHost::load_with_policy(Some(&init), false, true)
+            .err()
+            .unwrap();
         assert!(err.contains("broken.lua"));
         assert!(LuaHost::load_with_policy(Some(&init), true, true).is_ok());
 
         // --noplugin skips plugins cleanly.
         let (_, no_plug_cfg) = LuaHost::load(Some(&init), true).unwrap();
-        assert!(!no_plug_cfg
-            .keys
-            .contains_key(&KeyCombo::parse("ctrl+shift+x").unwrap()));
+        assert!(
+            !no_plug_cfg
+                .keys
+                .contains_key(&KeyCombo::parse("ctrl+shift+x").unwrap())
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1673,13 +1695,26 @@ end)
         });
         let (reloaded, cfg) = host.reload().unwrap();
         let live = reloaded.live_state.borrow();
-        assert_eq!((&*live.title, &*live.cwd, live.cols), ("editor", "/tmp", 155));
+        assert_eq!(
+            (&*live.title, &*live.cwd, live.cols),
+            ("editor", "/tmp", 155)
+        );
         drop(live);
 
         reloaded.fire_title("hello");
         reloaded.fire_bell();
-        assert_eq!(reloaded.lua().globals().get::<u32>("title_hits").unwrap(), 1);
-        assert_eq!(reloaded.lua().globals().get::<String>("last_title").unwrap(), "hello");
+        assert_eq!(
+            reloaded.lua().globals().get::<u32>("title_hits").unwrap(),
+            1
+        );
+        assert_eq!(
+            reloaded
+                .lua()
+                .globals()
+                .get::<String>("last_title")
+                .unwrap(),
+            "hello"
+        );
         assert_eq!(reloaded.lua().globals().get::<u32>("bell_hits").unwrap(), 1);
 
         if let Some(Action::LuaCallback(id)) =
@@ -1692,7 +1727,9 @@ end)
         let cmds = reloaded.drain_live_commands();
         assert_eq!(cmds.len(), 2);
         assert!(matches!(cmds[0], LiveCommand::SetOpacity(o) if (o - 0.85).abs() < 0.01));
-        assert!(matches!(&cmds[1], LiveCommand::SetColors(c) if c.background == Rgb::new(0x11, 0x22, 0x33)));
+        assert!(
+            matches!(&cmds[1], LiveCommand::SetColors(c) if c.background == Rgb::new(0x11, 0x22, 0x33))
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1755,7 +1792,11 @@ end)
 
             let opts = lua.create_table().unwrap();
             opts.set("path", sock_str.as_str()).unwrap();
-            let session: Table = client.get::<Function>("connect").unwrap().call(opts).unwrap();
+            let session: Table = client
+                .get::<Function>("connect")
+                .unwrap()
+                .call(opts)
+                .unwrap();
 
             let screen_opts = lua.create_table().unwrap();
             screen_opts.set("format", "vt").unwrap();
@@ -1815,8 +1856,11 @@ end)
         fs::create_dir_all(&tmp).unwrap();
 
         let init1 = tmp.join("init1.lua");
-        fs::write(&init1, "local forn = require('forn')\nforn.selection.copy_on_select = false\n")
-            .unwrap();
+        fs::write(
+            &init1,
+            "local forn = require('forn')\nforn.selection.copy_on_select = false\n",
+        )
+        .unwrap();
         let (_, cfg1) = LuaHost::load(Some(&init1), true).unwrap();
         assert!(!cfg1.selection.copy_on_select);
 
@@ -1838,7 +1882,10 @@ end)
         assert!(default_cfg.animations.enabled);
         assert!(default_cfg.animations.cursor.enabled);
         assert!(default_cfg.animations.cursor.smear);
-        assert_eq!(default_cfg.animations.cursor.preset, kine::config::SpringPreset::Cursor);
+        assert_eq!(
+            default_cfg.animations.cursor.preset,
+            kine::config::SpringPreset::Cursor
+        );
         assert_eq!(default_cfg.animations.cursor.duration_ms, 140);
         assert_eq!(default_cfg.animations.overlay_ms, 140);
         assert_eq!(default_cfg.animations.bell_ms, 180);
@@ -1848,7 +1895,11 @@ end)
         fs::create_dir_all(&tmp).unwrap();
 
         let init_off = tmp.join("off.lua");
-        fs::write(&init_off, "local forn = require('forn')\nforn.animations = false\n").unwrap();
+        fs::write(
+            &init_off,
+            "local forn = require('forn')\nforn.animations = false\n",
+        )
+        .unwrap();
         let (_, cfg_off) = LuaHost::load(Some(&init_off), true).unwrap();
         assert!(!cfg_off.animations.enabled);
 
@@ -1867,7 +1918,10 @@ end)
         assert!(cfg_named.animations.enabled);
         assert_eq!(cfg_named.animations.overlay_ms, 200);
         assert_eq!(cfg_named.animations.bell_ms, 0);
-        assert_eq!(cfg_named.animations.cursor.preset, kine::config::SpringPreset::Jelly);
+        assert_eq!(
+            cfg_named.animations.cursor.preset,
+            kine::config::SpringPreset::Jelly
+        );
         assert!(!cfg_named.animations.cursor.smear);
         assert!((cfg_named.animations.cursor.max_stretch - 4.5).abs() < 1e-6);
 
