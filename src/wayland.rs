@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -400,10 +401,10 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
         && let Ok(ipc_fd) = srv.as_fd().try_clone_to_owned()
     {
         let ipc_source = Generic::new(ipc_fd, Interest::READ, Mode::Level);
-        let _ = loop_handle.insert_source(ipc_source, |_, _, state: &mut AppState| {
-            state.poll_ipc();
+        loop_handle.insert_source(ipc_source, |_, _, state: &mut AppState| {
+            state.ipc_ready = true;
             Ok(PostAction::Continue)
-        });
+        }).map_err(|e| format!("failed to monitor IPC listener: {e}"))?;
     }
 
     if let Ok(signals) = Signals::new(&[Signal::SIGUSR1, Signal::SIGCHLD]) {
@@ -503,6 +504,8 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
         atlas,
         term,
         pty,
+        ipc_ready: false,
+        ipc_watches: Vec::new(),
         ipc_server,
         renderer,
     };
@@ -513,12 +516,8 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
             .dispatch(timeout, &mut state)
             .map_err(|e| format!("event loop error: {e}"))?;
 
-        if state
-            .ipc_server
-            .as_ref()
-            .is_some_and(IpcServer::has_active_clients)
-        {
-            state.poll_ipc();
+        if state.ipc_ready || state.ipc_timeout() == Some(Duration::ZERO) {
+            state.poll_ipc().map_err(|e| format!("IPC registration failed: {e}"))?;
         }
         state.flush_pty_writes();
         state.process_live_commands();
@@ -618,6 +617,8 @@ struct AppState {
     atlas: FontAtlas,
     term: Rc<RefCell<Term>>,
     pty: Pty,
+    ipc_ready: bool,
+    ipc_watches: Vec<(RawFd, bool, calloop::RegistrationToken)>,
     ipc_server: Option<IpcServer>,
     renderer: Renderer,
 }
@@ -917,10 +918,6 @@ impl AppState {
     /// when nothing is animating or pending, waking immediately on Wayland/PTY/IPC/signal events.
     fn next_dispatch_timeout(&self) -> Option<Duration> {
         if self.pty.has_pending_write()
-            || self
-                .ipc_server
-                .as_ref()
-                .is_some_and(IpcServer::has_active_clients)
             || self.sync_output_since.is_some()
         {
             return Some(Duration::from_millis(8));
@@ -955,7 +952,7 @@ impl AppState {
             Duration::from_millis(due_ms.saturating_sub(now_ms).max(1))
         });
         let (_, blink) = self.cursor_blink_phase(now);
-        [timeout, image_frame, blink].into_iter().flatten().min()
+        [timeout, image_frame, blink, self.ipc_timeout()].into_iter().flatten().min()
     }
 
     fn physical_size(&self) -> (u32, u32) {
@@ -974,11 +971,38 @@ impl AppState {
         (px, py)
     }
 
-    fn poll_ipc(&mut self) {
-        if let Some(ref mut srv) = self.ipc_server {
-            let lua = &self.lua_host;
-            srv.poll_clients(|verb, args| lua.dispatch_live_call(verb, args));
+    fn ipc_timeout(&self) -> Option<Duration> {
+        self.ipc_server.as_ref().and_then(IpcServer::timeout)
+    }
+
+    fn poll_ipc(&mut self) -> std::io::Result<()> {
+        self.ipc_ready = false;
+        let Some(srv) = &mut self.ipc_server else { return Ok(()) };
+        srv.poll_clients(|verb, args| self.lua_host.dispatch_live_call(verb, args));
+
+        // Change watches outside dispatch. Blocked writers wake only on writable
+        // readiness. Sockets with empty queues sleep until input or idle expiry.
+        self.ipc_watches.retain(|&(raw, writing, token)| {
+            let keep = srv.interests().any(|(fd, w)| (fd.as_raw_fd(), w) == (raw, writing));
+            if !keep {
+                self.loop_handle.remove(token);
+            }
+            keep
+        });
+        for (fd, writing) in srv.interests() {
+            let raw = fd.as_raw_fd();
+            if self.ipc_watches.iter().any(|w| w.0 == raw) {
+                continue;
+            }
+            let interest = if writing { Interest::WRITE } else { Interest::READ };
+            let source = Generic::new(fd.try_clone_to_owned()?, interest, Mode::Level);
+            let token = self.loop_handle.insert_source(source, |_, _, state| {
+                state.ipc_ready = true;
+                Ok(PostAction::Continue)
+            }).map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.ipc_watches.push((raw, writing, token));
         }
+        Ok(())
     }
 
     fn on_pty_readable(&mut self) {

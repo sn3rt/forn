@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -41,6 +41,7 @@ struct ClientConn {
 /// family wire protocol (4-byte big-endian length prefix + JSON body).
 pub struct IpcServer {
     listener: UnixListener,
+    inode: u64,
     path: PathBuf,
     clients: Vec<ClientConn>,
 }
@@ -49,34 +50,47 @@ impl IpcServer {
     /// Bind `$XDG_RUNTIME_DIR/forn/forn-<pid>.sock` (dir mode 0700).
     pub fn bind_default() -> io::Result<Self> {
         let dir = runtime_socket_dir();
-        fs::create_dir_all(&dir)?;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         let path = dir.join(format!("forn-{}.sock", std::process::id()));
         Self::bind(&path)
     }
 
     /// Bind a specific socket path (used in tests and explicit configurations).
     pub fn bind(path: &Path) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        match fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-        // Unlink stale socket if nothing is listening on it.
-        if path.exists() {
-            if UnixStream::connect(path).is_err() {
-                let _ = fs::remove_file(path);
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("socket '{}' is already active", path.display()),
-                ));
+        let dir = parent.symlink_metadata()?;
+        // Never follow a symlink or change permissions on a pre-existing directory.
+        let uid = unsafe { libc::geteuid() };
+        if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "IPC directory must be private and owned by this user",
+            ));
+        }
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {
+                match UnixStream::connect(path) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                        fs::remove_file(path)?
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+                }
             }
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let listener = UnixListener::bind(path)?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
+        let inode = path.symlink_metadata()?.ino();
         Ok(Self {
             listener,
+            inode,
             path: path.to_path_buf(),
             clients: Vec::new(),
         })
@@ -94,7 +108,7 @@ impl IpcServer {
     /// check and `MAX_CONNECTIONS`.
     pub fn accept_pending(&mut self) {
         let my_uid = unsafe { libc::geteuid() };
-        loop {
+        for _ in 0..MAX_CONNECTIONS {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     if self.clients.len() >= MAX_CONNECTIONS {
@@ -137,11 +151,13 @@ impl IpcServer {
             let mut drop_client = false;
             let client = &mut self.clients[i];
 
+            let mut eof = false;
             // 1. Read available bytes (non-blocking).
             let mut tmp = [0u8; 8192];
-            loop {
+            while client.write_buf.is_empty() {
                 match client.stream.read(&mut tmp) {
                     Ok(0) => {
+                        eof = true;
                         // Peer closed write side; keep only if we still have bytes to flush.
                         if client.write_buf.is_empty() && client.read_buf.len() < 4 {
                             drop_client = true;
@@ -169,7 +185,14 @@ impl IpcServer {
             }
 
             // 2. Process every complete length-prefixed frame in `read_buf`.
+            let mut requests = 0;
             while !drop_client && client.read_buf.len() >= 4 {
+                // Bound work per dispatch, even with many pipelined small requests.
+                requests += 1;
+                if requests > 64 {
+                    drop_client = true;
+                    break;
+                }
                 let frame_len = u32::from_be_bytes([
                     client.read_buf[0],
                     client.read_buf[1],
@@ -178,7 +201,7 @@ impl IpcServer {
                 ]) as usize;
 
                 if frame_len == 0 || frame_len > MAX_REQUEST_BYTES {
-                    enqueue_reply(
+                    drop_client = !enqueue_reply(
                         &mut client.write_buf,
                         Err(format!("invalid request frame length: {frame_len}")),
                     );
@@ -192,7 +215,9 @@ impl IpcServer {
                 let body = client.read_buf[4..4 + frame_len].to_vec();
                 client.read_buf.drain(..4 + frame_len);
                 let result = handle_request_body(&body, &mut dispatch);
-                enqueue_reply(&mut client.write_buf, result);
+                if !enqueue_reply(&mut client.write_buf, result) {
+                    drop_client = true;
+                }
             }
 
             // 3. Flush queued replies (non-blocking).
@@ -214,8 +239,11 @@ impl IpcServer {
                 }
             }
 
+            if eof && client.write_buf.is_empty() {
+                drop_client = true;
+            }
             // 4. Enforce idle timeout.
-            if now.duration_since(client.last_activity) > IDLE_TIMEOUT {
+            if now.duration_since(client.last_activity) >= IDLE_TIMEOUT {
                 drop_client = true;
             }
 
@@ -227,14 +255,29 @@ impl IpcServer {
         }
     }
 
-    pub fn has_active_clients(&self) -> bool {
-        !self.clients.is_empty()
+    pub fn timeout(&self) -> Option<Duration> {
+        self.clients
+            .iter()
+            .map(|c| IDLE_TIMEOUT.saturating_sub(c.last_activity.elapsed()))
+            .min()
+    }
+
+    pub fn interests(&self) -> impl Iterator<Item = (BorrowedFd<'_>, bool)> {
+        self.clients
+            .iter()
+            .map(|c| (c.stream.as_fd(), !c.write_buf.is_empty()))
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.inode)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -270,7 +313,7 @@ where
     dispatch(call, &args)
 }
 
-fn enqueue_reply(write_buf: &mut Vec<u8>, res: Result<Vec<JsonValue>, String>) {
+fn enqueue_reply(write_buf: &mut Vec<u8>, res: Result<Vec<JsonValue>, String>) -> bool {
     let payload_val = match res {
         Ok(values) => json!({
             "ok": true,
@@ -297,8 +340,12 @@ fn enqueue_reply(write_buf: &mut Vec<u8>, res: Result<Vec<JsonValue>, String>) {
         .unwrap_or_default(),
     };
 
+    if write_buf.len() + bytes.len() > MAX_RESPONSE_BYTES {
+        return false;
+    }
     write_buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     write_buf.extend_from_slice(&bytes);
+    true
 }
 
 pub fn check_json_depth(val: &JsonValue, depth: usize) -> Result<(), String> {
@@ -369,6 +416,27 @@ mod tests {
         let mut resp = vec![0u8; len];
         stream.read_exact(&mut resp).unwrap();
         serde_json::from_slice(&resp).unwrap()
+    }
+
+    #[test]
+    fn refuses_unsafe_socket_paths_and_oversized_queues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private = tmp.path().join("private");
+        let sock = private.join("test.sock");
+        let srv = IpcServer::bind(&sock).unwrap();
+        assert_eq!(sock.metadata().unwrap().mode() & 0o777, 0o600);
+        drop(srv);
+        fs::write(&sock, "keep").unwrap();
+        assert!(IpcServer::bind(&sock).is_err());
+        assert_eq!(fs::read(&sock).unwrap(), b"keep");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        assert!(IpcServer::bind(&link.join("other.sock")).is_err());
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(IpcServer::bind(&private.join("other.sock")).is_err());
+        let mut buf = vec![0; MAX_RESPONSE_BYTES];
+        assert!(!enqueue_reply(&mut buf, Ok(vec![])));
+        assert_eq!(buf.len(), MAX_RESPONSE_BYTES);
     }
 
     #[test]
