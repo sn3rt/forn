@@ -5,6 +5,7 @@
 //! `calloop` so `forn.on.color_scheme(mode)` reacts live to desktop theme flips.
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -57,7 +58,22 @@ pub fn spawn_color_scheme_watcher() -> Channel<DesktopColorScheme> {
             }
 
             // 2. Monitor SettingChanged signals live.
-            let Ok(mut child) = Command::new("gdbus")
+            let parent = std::process::id();
+            let mut monitor = Command::new("gdbus");
+            // SAFETY: only Linux syscalls and allocation-free error construction
+            // between fork and exec. Check for parent exit before prctl took effect.
+            unsafe {
+                monitor.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() as u32 != parent {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+            let Ok(mut child) = monitor
                 .args([
                     "monitor",
                     "--session",
@@ -76,6 +92,7 @@ pub fn spawn_color_scheme_watcher() -> Channel<DesktopColorScheme> {
 
             let Some(stdout) = child.stdout.take() else {
                 let _ = child.kill();
+                let _ = child.wait();
                 return;
             };
 
@@ -112,15 +129,18 @@ pub fn parse_portal_scheme(text: &str) -> Option<DesktopColorScheme> {
 pub fn send_desktop_notification(title: &str, body: &str) {
     let summary = if title.is_empty() { "forn" } else { title };
     let mut cmd = Command::new("notify-send");
-    cmd.arg("-a").arg("forn").arg(summary);
+    cmd.args(["-a", "forn", "--", summary]);
     if !body.is_empty() {
         cmd.arg(body);
     }
-    let _ = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    let _ = thread::Builder::new()
+        .name("forn-notify".into())
+        .spawn(move || {
+            let _ = cmd.status();
+        });
 }
 
 #[cfg(test)]
