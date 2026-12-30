@@ -660,6 +660,7 @@ fn build_forn_module(
     forn.set("live", live)?;
     forn.set("stream", stream)?;
     forn.set("fs", fs_tbl)?;
+    forn.set("security", lua.create_table()?)?;
     forn.set("selection", lua.create_table()?)?;
     let anims = lua.create_table()?;
     anims.set("cursor", lua.create_table()?)?;
@@ -1113,6 +1114,28 @@ fn extract_config(lua: &Lua) -> Result<Config, String> {
             }
             cfg.font.fallback = list;
         }
+    }
+
+    if let Some(sec) = forn.get::<Option<Table>>("security").map_err(fmt_err)? {
+        use crate::config::ClipboardPolicy;
+        for (name, value) in [
+            ("confirm_paste", &mut cfg.security.confirm_paste),
+            ("confirm_close", &mut cfg.security.confirm_close),
+            ("kitty_file", &mut cfg.security.kitty_file),
+            ("kitty_shm", &mut cfg.security.kitty_shm),
+        ] {
+            match sec.get::<Value>(name).map_err(fmt_err)? {
+                Value::Nil => {}
+                Value::Boolean(b) => *value = b,
+                _ => return Err(format!("forn.security.{name} must be a boolean")),
+            }
+        }
+        cfg.security.osc52_write = match sec.get::<Option<String>>("osc52_write").map_err(fmt_err)?.as_deref() {
+            None | Some("ask") => ClipboardPolicy::Ask,
+            Some("deny") => ClipboardPolicy::Deny,
+            Some("allow") => ClipboardPolicy::Allow,
+            _ => return Err("forn.security.osc52_write must be ask, allow or deny".into()),
+        };
     }
 
     // `forn.ipc = { enabled = true | false }`
@@ -1760,6 +1783,26 @@ end)
         client_thread.join().unwrap();
         drop(server);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn security_policy_rejects_ambiguous_values() {
+        use crate::config::ClipboardPolicy;
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init.lua");
+        let load = |opts: &str| {
+            fs::write(&init, format!("require('forn').security = {{{opts}}}")).unwrap();
+            LuaHost::load(Some(&init), true).map(|(_, cfg)| cfg.security)
+        };
+        let defaults = load("").unwrap();
+        assert!(defaults.confirm_paste && defaults.confirm_close);
+        assert!(!defaults.kitty_shm && !defaults.kitty_file);
+        assert_eq!(defaults.osc52_write, ClipboardPolicy::Ask);
+        let custom = load("kitty_shm = true, osc52_write = 'deny'").unwrap();
+        assert!(custom.kitty_shm);
+        assert_eq!(custom.osc52_write, ClipboardPolicy::Deny);
+        assert!(load("kitty_file = 'false'").is_err());
+        assert!(load("osc52_write = 'yes'").is_err());
     }
 
     #[test]

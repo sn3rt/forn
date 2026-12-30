@@ -22,6 +22,15 @@ forn.font = {
   },
 }
 
+-- Approve requests with Ctrl+Shift+Y or dismiss them with Escape.
+forn.security = {
+  confirm_paste = true, -- multiline text and control characters
+  confirm_close = true, -- shell foreground jobs and explicit -e commands
+  osc52_write = "ask",  -- "ask" | "allow" | "deny" (reads unsupported)
+  kitty_file = false,   -- opt in to file-backed image transfers
+  kitty_shm = false,    -- opt in to shared-memory image transfers
+}
+
 forn.ipc = {
   enabled = true,     -- per-window Unix socket ($FORN_SOCKET) for buff / siblings
 }

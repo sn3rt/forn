@@ -31,8 +31,8 @@ pub struct DropActionItem {
 pub enum DropExecution {
     /// Send via bracketed paste (`encode_paste`) so shells & TUIs like `fex` detect a drop.
     Paste { payload: String, count: usize },
-    /// Write a shell command directly to the PTY and display a toast.
-    Command { cmd: String, toast: String },
+    /// Insert a command for review without submitting it.
+    Command { cmd: String },
 }
 
 const DROP_ACTIONS: [DropActionItem; 5] = [
@@ -158,16 +158,13 @@ impl DropPicker {
 
         match action.kind {
             DropActionKind::Copy => Some(DropExecution::Command {
-                cmd: format!("cp -ri -- {escaped_list} .\r"),
-                toast: format!("Copy {count} item(s) here"),
+                cmd: format!("cp -ri -- {escaped_list} ."),
             }),
             DropActionKind::Move => Some(DropExecution::Command {
-                cmd: format!("mv -i -- {escaped_list} .\r"),
-                toast: format!("Move {count} item(s) here"),
+                cmd: format!("mv -i -- {escaped_list} ."),
             }),
             DropActionKind::Symlink => Some(DropExecution::Command {
-                cmd: format!("ln -s -- {escaped_list} .\r"),
-                toast: format!("Symlink {count} item(s) here"),
+                cmd: format!("ln -s -- {escaped_list} ."),
             }),
             DropActionKind::PastePath => Some(DropExecution::Paste {
                 payload: format!("{escaped_list} "),
@@ -186,8 +183,7 @@ impl DropPicker {
                 };
                 let esc = shell_escape_path(&target);
                 Some(DropExecution::Command {
-                    cmd: format!("cd -- {esc}\r"),
-                    toast: "Changed directory".to_string(),
+                    cmd: format!("cd -- {esc}"),
                 })
             }
         }
@@ -564,45 +560,33 @@ pub fn shell_escape_path(path: &str) -> String {
     format!("'{escaped}'")
 }
 
-/// Parse a `text/uri-list` payload dropped via Wayland DnD into local file paths / URIs.
+/// Only local absolute file paths may enter the shell command picker.
+/// Reject the entire drop if a filename cannot be represented safely.
 pub fn parse_uri_list(raw: &str) -> Vec<String> {
     raw.lines()
-        .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|line| {
-            if let Some(rest) = line.strip_prefix("file://") {
-                // Strip optional `localhost` hostname prefix (`file://localhost/path` or `file:///path`).
-                let path = if let Some(stripped) = rest.strip_prefix("localhost/") {
-                    format!("/{stripped}")
+            let rest = line.strip_prefix("file://")?;
+            let path = rest.strip_prefix("localhost/").map_or_else(
+                || rest.strip_prefix('/'),
+                Some,
+            )?;
+            let mut bytes = path.bytes();
+            let mut out = vec![b'/'];
+            while let Some(b) = bytes.next() {
+                if b == b'%' {
+                    let hi = char::from(bytes.next()?).to_digit(16)?;
+                    let lo = char::from(bytes.next()?).to_digit(16)?;
+                    out.push((hi * 16 + lo) as u8);
                 } else {
-                    rest.to_string()
-                };
-                percent_decode(&path)
-            } else {
-                line.to_string()
+                    out.push(b);
+                }
             }
+            let path = String::from_utf8(out).ok()?;
+            (!path.chars().any(char::is_control)).then_some(path)
         })
-        .collect()
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -637,6 +621,15 @@ mod tests {
     }
 
     #[test]
+    fn rejects_remote_malformed_and_control_character_drops() {
+        for bad in ["file://other/tmp/a", "https://example.org", "file:///a%0Ab",
+                    "file:///a%1B", "file:///%FF", "file:///truncated%"] {
+            assert!(parse_uri_list(&format!("file:///ok\n{bad}")).is_empty());
+        }
+        assert_eq!(parse_uri_list("file://localhost/tmp/a%27b"), ["/tmp/a'b"]);
+    }
+
+    #[test]
     fn drop_picker_builds_copy_move_symlink_paste_and_cd_commands() {
         let mut picker = DropPicker::default();
         picker.open(vec!["/tmp/hello world.txt".into()]);
@@ -646,8 +639,7 @@ mod tests {
         assert_eq!(
             picker.select_key('c'),
             Some(DropExecution::Command {
-                cmd: "cp -ri -- '/tmp/hello world.txt' .\r".into(),
-                toast: "Copy 1 item(s) here".into(),
+                cmd: "cp -ri -- '/tmp/hello world.txt' .".into(),
             })
         );
         assert!(!picker.active);
@@ -658,8 +650,7 @@ mod tests {
         assert_eq!(
             picker.confirm(),
             Some(DropExecution::Command {
-                cmd: "mv -i -- /tmp/a /tmp/b .\r".into(),
-                toast: "Move 2 item(s) here".into(),
+                cmd: "mv -i -- /tmp/a /tmp/b .".into(),
             })
         );
 
@@ -676,8 +667,7 @@ mod tests {
         assert_eq!(
             picker.select_key('d'),
             Some(DropExecution::Command {
-                cmd: "cd -- /tmp\r".into(),
-                toast: "Changed directory".into(),
+                cmd: "cd -- /tmp".into(),
             })
         );
     }

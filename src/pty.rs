@@ -146,6 +146,12 @@ impl Pty {
         self.master.as_fd()
     }
 
+    pub fn has_foreground_job(&self) -> bool {
+        // SAFETY: master is a live PTY fd. The shell owns its own process group.
+        let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        foreground > 0 && foreground != self.child_pid
+    }
+
     pub fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<()> {
         let ws = libc::winsize {
             ws_row: rows,

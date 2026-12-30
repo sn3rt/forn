@@ -70,6 +70,25 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 /// Leave the cursor solid after this long without input or movement, so an idle window sleeps.
 const CURSOR_BLINK_STOP_AFTER: Duration = Duration::from_secs(15);
 
+enum Confirmation {
+    Paste(String),
+    Clipboard(String),
+    Close,
+}
+
+fn needs_paste_confirmation(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+fn read_offer(pipe: impl Read) -> std::io::Result<String> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut text = String::new();
+    if pipe.take(LIMIT + 1).read_to_string(&mut text)? > LIMIT as usize {
+        return Err(std::io::Error::other("clipboard/drop exceeds 8 MiB"));
+    }
+    Ok(text)
+}
+
 enum PipeResult {
     Clipboard(String),
     Drop { mime: String, data: String },
@@ -339,6 +358,8 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
     ));
     {
         let mut t = term.borrow_mut();
+        t.set_image_sources(config.security.kitty_file, config.security.kitty_shm)
+            .map_err(|e| format!("failed to configure Kitty image sources: {e:?}"))?;
         t.set_default_cursor(config.cursor.style, config.cursor.blink);
         t.set_scrollback(config.scrollback)
             .map_err(|e| format!("failed to set scrollback limit: {e:?}"))?;
@@ -491,6 +512,7 @@ pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result
         next_image_frame_ms: None,
         sync_output_since: None,
         progress: None,
+        confirmation: None,
         hint_mode: HintMode::default(),
         drop_picker: DropPicker::default(),
         drop_picker_timeline: None,
@@ -604,6 +626,7 @@ struct AppState {
     next_image_frame_ms: Option<u64>,
     sync_output_since: Option<Instant>,
     progress: Option<ProgressInfo>,
+    confirmation: Option<Confirmation>,
     hint_mode: HintMode,
     drop_picker: DropPicker,
     drop_picker_timeline: Option<Timeline>,
@@ -1070,7 +1093,12 @@ impl AppState {
                     }
                 }
                 TermEffect::ClipboardWrite(text) => {
-                    self.set_clipboard(text);
+                    use crate::config::ClipboardPolicy;
+                    match self.config.security.osc52_write {
+                        ClipboardPolicy::Allow => self.set_clipboard(text),
+                        ClipboardPolicy::Ask => self.ask(Confirmation::Clipboard(text)),
+                        ClipboardPolicy::Deny => {}
+                    }
                 }
                 TermEffect::Progress(info) => {
                     self.progress = if info.kind == ProgressKind::Remove {
@@ -1115,9 +1143,7 @@ impl AppState {
                 LiveCommand::ReloadConfig => {
                     self.reload_config();
                 }
-                LiveCommand::Quit => {
-                    self.should_exit = true;
-                }
+                LiveCommand::Quit => self.request_quit(),
             }
         }
     }
@@ -1139,6 +1165,13 @@ impl AppState {
                 } else {
                     let _ = self.renderer.set_post_shader(None);
                 }
+                if let Err(e) = self.term.borrow_mut().set_image_sources(
+                    new_cfg.security.kitty_file, new_cfg.security.kitty_shm,
+                ) {
+                    eprintln!("forn: failed to update Kitty image permissions: {e:?}");
+                    return;
+                }
+                self.confirmation = None;
                 self.lua_host = new_host;
                 self.config = new_cfg;
                 let mut t = self.term.borrow_mut();
@@ -1205,6 +1238,14 @@ impl AppState {
     }
 
     fn build_hud_pills(&self, now: Instant) -> Vec<(String, f32)> {
+        if let Some(question) = &self.confirmation {
+            let prompt = match question {
+                Confirmation::Paste(text) => format!("Paste {} bytes with control characters?", text.len()),
+                Confirmation::Clipboard(text) => format!("OSC 52: replace clipboard ({} bytes)?", text.len()),
+                Confirmation::Close => "Close running job?".into(),
+            };
+            return vec![(prompt, 1.0), ("Ctrl+Shift+Y: yes   Esc: cancel".into(), 1.0)];
+        }
         let mut pills = Vec::new();
         if let Some(summary) = self.term.borrow().search_summary() {
             let counter = if summary.total_matches == 0 {
@@ -1298,10 +1339,10 @@ impl AppState {
             hints: &visible_hints,
             hint_typed_len: self.hint_mode.typed.len(),
             hud_pills: &hud_pills,
-            drop_picker: (self.drop_picker.active || drop_picker_progress > 0.005)
+            drop_picker: (self.confirmation.is_none() && (self.drop_picker.active || drop_picker_progress > 0.005))
                 .then_some(&self.drop_picker),
             drop_picker_progress,
-            help_overlay: (self.help_overlay.active || help_overlay_progress > 0.005)
+            help_overlay: (self.confirmation.is_none() && (self.help_overlay.active || help_overlay_progress > 0.005))
                 .then_some(&self.help_overlay),
             help_overlay_progress,
             bell_intensity,
@@ -1404,6 +1445,35 @@ impl AppState {
         }
     }
 
+    fn ask(&mut self, question: Confirmation) {
+        if self.confirmation.is_none() {
+            self.confirmation = Some(question);
+            self.term.borrow_mut().mark_dirty();
+        }
+    }
+
+    fn request_quit(&mut self) {
+        if self.config.security.confirm_close
+            && (self.pty.has_foreground_job() || !self.cli.command.is_empty())
+        {
+            self.ask(Confirmation::Close);
+        } else {
+            self.should_exit = true;
+        }
+    }
+
+    fn paste_text(&mut self, text: String) {
+        if self.confirmation.is_some() {
+            return;
+        }
+        if self.config.security.confirm_paste && needs_paste_confirmation(&text) {
+            self.ask(Confirmation::Paste(text));
+        } else {
+            let encoded = self.term.borrow().encode_paste(&text);
+            self.send_to_pty(&encoded);
+        }
+    }
+
     fn set_clipboard(&mut self, text: String) {
         self.clipboard_text = text;
         if let (Some(ddm), Some(dd)) = (&self.data_device_manager, &self.data_device) {
@@ -1428,7 +1498,7 @@ impl AppState {
                 .map(|s| s.to_string())
         });
         let Some(mime) = mime else { return };
-        if let Ok(mut pipe) = offer.receive(mime) {
+        if let Ok(pipe) = offer.receive(mime) {
             // Flush wl_data_offer.receive to the compositor before reading on a helper thread
             // so the clipboard owner receives `send` and self-paste never deadlocks.
             let _ = self.conn.flush();
@@ -1436,9 +1506,9 @@ impl AppState {
             let _ = std::thread::Builder::new()
                 .name("forn-paste".into())
                 .spawn(move || {
-                    let mut text = String::new();
-                    if pipe.read_to_string(&mut text).is_ok() && !text.is_empty() {
-                        let _ = tx.send(PipeResult::Clipboard(text));
+                    match read_offer(pipe) {
+                        Ok(text) => { let _ = tx.send(PipeResult::Clipboard(text)); }
+                        Err(err) => eprintln!("forn: clipboard read failed: {err}"),
                     }
                 });
         }
@@ -1448,8 +1518,7 @@ impl AppState {
         match res {
             PipeResult::Clipboard(text) => {
                 if !text.is_empty() {
-                    let encoded = self.term.borrow().encode_paste(&text);
-                    self.send_to_pty(&encoded);
+                    self.paste_text(text);
                 }
             }
             PipeResult::Drop { mime, data } => {
@@ -1457,7 +1526,7 @@ impl AppState {
                     offer.finish();
                     let _ = self.conn.flush();
                 }
-                if data.is_empty() {
+                if data.is_empty() || self.confirmation.is_some() {
                     return;
                 }
                 if mime == "text/uri-list" {
@@ -1495,8 +1564,7 @@ impl AppState {
                         }
                     }
                 } else {
-                    let encoded = self.term.borrow().encode_paste(&data);
-                    self.send_to_pty(&encoded);
+                    self.paste_text(data);
                 }
             }
         }
@@ -1510,9 +1578,9 @@ impl AppState {
                 self.send_to_pty(&encoded);
                 self.show_toast(format!("Dropped {count} item(s)"));
             }
-            DropExecution::Command { cmd, toast } => {
-                self.send_to_pty(cmd.as_bytes());
-                self.show_toast(toast);
+            DropExecution::Command { cmd } => {
+                self.paste_text(cmd);
+                self.show_toast("Review command before pressing Enter");
             }
         }
         self.term.borrow_mut().mark_dirty();
@@ -1575,9 +1643,7 @@ impl AppState {
             Action::ReloadConfig => {
                 self.reload_config();
             }
-            Action::Quit => {
-                self.should_exit = true;
-            }
+            Action::Quit => self.request_quit(),
             Action::FontSizeDelta(delta) => {
                 self.config.font.size = (self.config.font.size + delta).clamp(4.0, 96.0);
                 self.reconfigure_font_and_grid();
@@ -1774,6 +1840,26 @@ impl AppState {
     }
 
     fn handle_key(&mut self, event: KeyEvent, action: vt_key::Action) {
+        if self.confirmation.is_some() {
+            if matches!(action, vt_key::Action::Press) {
+                if event.keysym == Keysym::Escape {
+                    self.confirmation = None;
+                } else if self.modifiers.ctrl && self.modifiers.shift
+                    && matches!(event.keysym, Keysym::y | Keysym::Y)
+                {
+                    match self.confirmation.take().unwrap() {
+                        Confirmation::Paste(text) => {
+                            let encoded = self.term.borrow().encode_paste(&text);
+                            self.send_to_pty(&encoded);
+                        }
+                        Confirmation::Clipboard(text) => self.set_clipboard(text),
+                        Confirmation::Close => self.should_exit = true,
+                    }
+                }
+                self.term.borrow_mut().mark_dirty();
+            }
+            return;
+        }
         // Modal overlays intercept key presses before normal terminal dispatch.
         if self.drop_picker.active {
             if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
@@ -1922,7 +2008,7 @@ impl CompositorHandler for AppState {
 
 impl WindowHandler for AppState {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.should_exit = true;
+        self.request_quit();
     }
 
     fn configure(
@@ -2193,6 +2279,9 @@ impl PointerHandler for AppState {
         let (phys_w, phys_h) = self.physical_size();
         let (pad_x, pad_y) = self.scaled_padding();
 
+        if self.confirmation.is_some() {
+            return;
+        }
         for ev in events {
             self.pointer_x = ev.position.0;
             self.pointer_y = ev.position.1;
@@ -2636,7 +2725,7 @@ impl DataDeviceHandler for AppState {
             offer.finish();
             return;
         };
-        let Ok(mut pipe) = offer.receive(mime.clone()) else {
+        let Ok(pipe) = offer.receive(mime.clone()) else {
             offer.finish();
             return;
         };
@@ -2648,8 +2737,10 @@ impl DataDeviceHandler for AppState {
         let _ = std::thread::Builder::new()
             .name("forn-drop".into())
             .spawn(move || {
-                let mut data = String::new();
-                let _ = pipe.read_to_string(&mut data);
+                let data = read_offer(pipe).unwrap_or_else(|e| {
+                    eprintln!("forn: drop failed: {e}");
+                    String::new()
+                });
                 let _ = tx.send(PipeResult::Drop { mime, data });
             });
     }
@@ -2997,6 +3088,16 @@ mod tests {
             relative_direction: None,
             stop,
         }
+    }
+
+    #[test]
+    fn paste_confirmation_and_offer_limits() {
+        assert!(!needs_paste_confirmation("ordinary text 🎉"));
+        for text in ["cmd\n", "a\rb", "\x1b[201~", "\0", "\t", "\u{9b}"] {
+            assert!(needs_paste_confirmation(text));
+        }
+        assert!(read_offer(std::io::repeat(b'x')).is_err());
+        assert!(read_offer(&b"\xff"[..]).is_err());
     }
 
     #[test]

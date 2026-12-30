@@ -431,11 +431,10 @@ impl Term {
 
         let mut terminal = Terminal::new(cols, rows)?;
         terminal.resize(cols, rows, cell_w, cell_h)?;
-        if kitty_limit > 0 {
-            terminal.set_kitty_image_storage_limit(Some(kitty_limit as u64))?;
-            terminal.set_kitty_image_from_shared_mem_allowed(true)?;
-            terminal.set_kitty_image_from_file_allowed(true)?;
-        }
+        terminal.set_kitty_image_storage_limit(Some(kitty_limit as u64))?;
+        terminal.set_kitty_image_from_shared_mem_allowed(false)?;
+        terminal.set_kitty_image_from_file_allowed(false)?;
+        terminal.set_kitty_image_temp_file_dir(None)?;
 
         let effects = Rc::new(RefCell::new(Vec::new()));
         let shared_info = Rc::new(Cell::new(SharedTermInfo {
@@ -499,6 +498,12 @@ impl Term {
         term.apply_colors(colors)?;
         term.set_default_cursor(default_cursor, false);
         Ok(term)
+    }
+
+    pub fn set_image_sources(&mut self, file: bool, shm: bool) -> Result<(), VtError> {
+        self.terminal.set_kitty_image_from_file_allowed(file)?;
+        self.terminal.set_kitty_image_from_shared_mem_allowed(shm)?;
+        Ok(())
     }
 
     pub fn cols(&self) -> u16 {
@@ -1887,10 +1892,19 @@ mod tests {
     }
 
     #[test]
+    fn zero_kitty_limit_disables_graphics() {
+        let term = Term::new(20, 10, 8, 16, &ColorConfig::default(), CursorShape::Block, 0).unwrap();
+        assert_eq!(term.terminal.kitty_image_storage_limit().unwrap(), 0);
+    }
+
+    #[test]
     fn kitty_shm_and_file_transfers_enabled_and_inplace_frame_updates_reupload() {
         let colors = ColorConfig::default();
         let mut term = Term::new(20, 10, 8, 16, &colors, CursorShape::Block, 64 * 1024 * 1024)
             .expect("terminal init");
+        assert!(!term.terminal.is_kitty_image_from_file_allowed().unwrap());
+        assert!(!term.terminal.is_kitty_image_from_shared_mem_allowed().unwrap());
+        term.set_image_sources(true, true).unwrap();
         assert!(term.terminal.is_kitty_image_from_shared_mem_allowed().unwrap());
         assert!(term.terminal.is_kitty_image_from_file_allowed().unwrap());
 

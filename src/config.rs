@@ -573,7 +573,36 @@ impl Default for AnimationConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct SecurityConfig {
+    pub confirm_paste: bool,
+    pub confirm_close: bool,
+    pub osc52_write: ClipboardPolicy,
+    pub kitty_file: bool,
+    pub kitty_shm: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardPolicy {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            confirm_paste: true,
+            confirm_close: true,
+            osc52_write: ClipboardPolicy::Ask,
+            kitty_file: false,
+            kitty_shm: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
+    pub security: SecurityConfig,
     pub font: FontConfig,
     pub colors: ColorConfig,
     pub cursor: CursorConfig,
@@ -616,6 +645,7 @@ impl Default for Config {
         }
 
         Self {
+            security: SecurityConfig::default(),
             font: FontConfig::default(),
             colors: ColorConfig::default(),
             cursor: CursorConfig::default(),
