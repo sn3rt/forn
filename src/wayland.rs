@@ -216,7 +216,7 @@ impl ShellSurface {
     }
 }
 
-pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
+pub fn run(mut lua_host: LuaHost, config: Config, cli: crate::CliArgs) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| {
         let wd = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "<unset>".into());
         let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "<unset>".into());
@@ -439,6 +439,7 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
     let start_time = Instant::now();
 
     let mut state = AppState {
+        cli,
         conn,
         registry_state,
         compositor_state,
@@ -551,6 +552,7 @@ fn apply_shader_file(renderer: &mut Renderer, path: &Path, config_dir: &Path) {
 }
 
 struct AppState {
+    cli: crate::CliArgs,
     conn: Connection,
     registry_state: RegistryState,
     compositor_state: CompositorState,
@@ -1099,7 +1101,8 @@ impl AppState {
 
     fn reload_config(&mut self) {
         match self.lua_host.reload() {
-            Ok((new_host, new_cfg)) => {
+            Ok((new_host, mut new_cfg)) => {
+                self.cli.apply(&mut new_cfg);
                 let term_for_lua = Rc::clone(&self.term);
                 new_host.set_screen_reader(Box::new(move |fmt, max_bytes| {
                     term_for_lua
@@ -1121,6 +1124,7 @@ impl AppState {
                 let _ = t.set_scrollback(self.config.scrollback);
                 drop(t);
                 self.reconfigure_font_and_grid();
+                self.lua_host.fire_reload();
                 self.show_toast("Reloaded config");
             }
             Err(err) => {

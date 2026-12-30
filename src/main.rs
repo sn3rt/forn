@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use crate::config::{LayerAnchor, LayerConfig};
 use crate::lua::{CLIENT_LUA_SRC, LuaHost};
 
+#[derive(Default)]
 struct CliArgs {
     config: Option<PathBuf>,
     no_plugins: bool,
@@ -30,17 +31,7 @@ struct CliArgs {
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut args = std::env::args().skip(1);
-    let mut parsed = CliArgs {
-        config: None,
-        no_plugins: false,
-        check_config: false,
-        title: None,
-        app_id: None,
-        working_directory: None,
-        shader: None,
-        layer: None,
-        command: Vec::new(),
-    };
+    let mut parsed = CliArgs::default();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -130,6 +121,30 @@ OPTIONS:
     );
 }
 
+impl CliArgs {
+    fn apply(&self, config: &mut config::Config) {
+        if let Some(title) = &self.title {
+            config.window.title = title.clone();
+        }
+        if let Some(app_id) = &self.app_id {
+            config.window.app_id = app_id.clone();
+        }
+        if let Some(wd) = &self.working_directory {
+            config.shell.working_directory = Some(wd.clone());
+        }
+        if let Some(shader) = &self.shader {
+            config.window.shader = Some(shader.clone());
+        }
+        if let Some(layer) = &self.layer {
+            config.window.layer = Some(layer.clone());
+        }
+        if !self.command.is_empty() {
+            config.shell.program = Some(self.command[0].clone());
+            config.shell.args = self.command[1..].to_vec();
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match parse_args() {
         Ok(Some(c)) => c,
@@ -140,7 +155,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let (lua_host, mut config) = match LuaHost::load(cli.config.as_deref(), cli.no_plugins) {
+    let (lua_host, mut config) = match LuaHost::load_with_policy(cli.config.as_deref(), cli.no_plugins, cli.check_config) {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("forn: {e}");
@@ -161,27 +176,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Some(title) = cli.title {
-        config.window.title = title;
-    }
-    if let Some(app_id) = cli.app_id {
-        config.window.app_id = app_id;
-    }
-    if let Some(wd) = cli.working_directory {
-        config.shell.working_directory = Some(wd);
-    }
-    if let Some(shader) = cli.shader {
-        config.window.shader = Some(shader);
-    }
-    if let Some(layer) = cli.layer {
-        config.window.layer = Some(layer);
-    }
-    if !cli.command.is_empty() {
-        config.shell.program = Some(cli.command[0].clone());
-        config.shell.args = cli.command[1..].to_vec();
-    }
+    cli.apply(&mut config);
+    lua_host.update_live_snapshot(|s| s.title = config.window.title.clone());
 
-    if let Err(e) = wayland::run(lua_host, config) {
+    if let Err(e) = wayland::run(lua_host, config, cli) {
         eprintln!("forn: {e}");
         return ExitCode::FAILURE;
     }

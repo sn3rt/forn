@@ -101,6 +101,14 @@ impl LuaHost {
         explicit_config: Option<&Path>,
         no_plugins: bool,
     ) -> Result<(Self, Config), String> {
+        Self::load_with_policy(explicit_config, no_plugins, false)
+    }
+
+    pub fn load_with_policy(
+        explicit_config: Option<&Path>,
+        no_plugins: bool,
+        strict_plugins: bool,
+    ) -> Result<(Self, Config), String> {
         let (config_dir, config_path) = match explicit_config {
             Some(p) => {
                 let dir = p
@@ -177,6 +185,9 @@ impl LuaHost {
                             .set_mode(ChunkMode::Text)
                             .exec()
                         {
+                            if strict_plugins {
+                                return Err(format!("plugin '{}' failed to load: {err}", plugin.display()));
+                            }
                             eprintln!(
                                 "forn: plugin '{}' failed to load (continuing):\n{err}",
                                 plugin.display()
@@ -184,6 +195,9 @@ impl LuaHost {
                         }
                     }
                     Err(err) => {
+                        if strict_plugins {
+                            return Err(format!("failed to read plugin '{}': {err}", plugin.display()));
+                        }
                         eprintln!(
                             "forn: failed to read plugin '{}' (continuing): {err}",
                             plugin.display()
@@ -219,7 +233,14 @@ impl LuaHost {
         if let Some(ref sock) = self.socket_path {
             host.set_socket_path(sock);
         }
-        host.fire_reload();
+        let current = self.live_state.borrow();
+        host.update_live_snapshot(|s| {
+            s.title.clone_from(&current.title);
+            s.cwd.clone_from(&current.cwd);
+            s.cols = current.cols;
+            s.rows = current.rows;
+        });
+        // The caller fires reload after attaching the reader and resizing the grid.
         Ok((host, cfg))
     }
 
@@ -1553,6 +1574,12 @@ forn.keys["ctrl+shift+x"] = forn.action.send_text("hello")
         let cmds = host.drain_live_commands();
         assert!(matches!(cmds.as_slice(), [LiveCommand::SetFontSize(sz)] if (*sz - 16.0).abs() < 0.01));
 
+        fs::write(tmp.join("plugin/broken.lua"), "error('broken plugin')").unwrap();
+        assert!(LuaHost::load(Some(&init), false).is_ok());
+        let err = LuaHost::load_with_policy(Some(&init), false, true).err().unwrap();
+        assert!(err.contains("broken.lua"));
+        assert!(LuaHost::load_with_policy(Some(&init), true, true).is_ok());
+
         // --noplugin skips plugins cleanly.
         let (_, no_plug_cfg) = LuaHost::load(Some(&init), true).unwrap();
         assert!(!no_plug_cfg
@@ -1616,7 +1643,15 @@ end)
         .unwrap();
 
         let (host, _) = LuaHost::load(Some(&init), false).unwrap();
+        host.update_live_snapshot(|s| {
+            s.title = "editor".into();
+            s.cwd = "/tmp".into();
+            s.cols = 155;
+        });
         let (reloaded, cfg) = host.reload().unwrap();
+        let live = reloaded.live_state.borrow();
+        assert_eq!((&*live.title, &*live.cwd, live.cols), ("editor", "/tmp", 155));
+        drop(live);
 
         reloaded.fire_title("hello");
         reloaded.fire_bell();
