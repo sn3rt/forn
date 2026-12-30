@@ -22,8 +22,8 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers, RepeatInfo};
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler,
-    ThemeSpec, ThemedPointer,
+    AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind,
+    PointerHandler, ThemeSpec, ThemedPointer,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -78,6 +78,64 @@ enum PointerDrag {
     Selecting,
     /// Mouse press forwarded to the PTY multiplexer/TUI; Motion sends `Some(btn)` for real SGR Drag.
     Forwarded(vt_mouse::Button),
+}
+
+/// Converts Wayland `AxisScroll` events (high-res `value120` wheel ticks, legacy
+/// `discrete` notches, and continuous touchpad `absolute` pixel deltas) into
+/// discrete terminal scroll steps.
+#[derive(Debug, Default)]
+struct ScrollAccumulator {
+    remainder_v120: i32,
+    remainder_px: f64,
+}
+
+impl ScrollAccumulator {
+    /// Wayland `wl_pointer::axis_value120` units per single logical wheel detent.
+    const V120_PER_STEP: i32 = 120;
+    /// Standard Wayland / libinput logical pixels per single continuous scroll step.
+    const PIXELS_PER_STEP: f64 = 15.0;
+
+    fn accumulate(&mut self, scroll: AxisScroll) -> i32 {
+        let steps = if scroll.value120 != 0 {
+            self.remainder_px = 0.0;
+            if self.remainder_v120 != 0
+                && self.remainder_v120.signum() != scroll.value120.signum()
+            {
+                self.remainder_v120 = 0;
+            }
+            self.remainder_v120 = self.remainder_v120.saturating_add(scroll.value120);
+            let whole = self.remainder_v120 / Self::V120_PER_STEP;
+            self.remainder_v120 %= Self::V120_PER_STEP;
+            whole
+        } else if scroll.discrete != 0 {
+            self.remainder_v120 = 0;
+            self.remainder_px = 0.0;
+            scroll.discrete
+        } else if scroll.absolute != 0.0 {
+            self.remainder_v120 = 0;
+            // Drop stale opposite-sign remainder so direction reversals feel immediate.
+            if self.remainder_px != 0.0
+                && self.remainder_px.signum() != scroll.absolute.signum()
+            {
+                self.remainder_px = 0.0;
+            }
+            self.remainder_px += scroll.absolute;
+            let whole = (self.remainder_px / Self::PIXELS_PER_STEP).trunc() as i32;
+            self.remainder_px -= f64::from(whole) * Self::PIXELS_PER_STEP;
+            whole
+        } else {
+            0
+        };
+        if scroll.stop {
+            self.reset();
+        }
+        steps
+    }
+
+    fn reset(&mut self) {
+        self.remainder_v120 = 0;
+        self.remainder_px = 0.0;
+    }
 }
 
 struct ToastState {
@@ -407,6 +465,8 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         middle_pressed: false,
         right_pressed: false,
         pointer_drag: PointerDrag::None,
+        scroll_accum_x: ScrollAccumulator::default(),
+        scroll_accum_y: ScrollAccumulator::default(),
         last_drag_scroll: None,
         last_click_time: None,
         click_count: 0,
@@ -510,6 +570,8 @@ struct AppState {
     middle_pressed: bool,
     right_pressed: bool,
     pointer_drag: PointerDrag,
+    scroll_accum_x: ScrollAccumulator,
+    scroll_accum_y: ScrollAccumulator,
     last_drag_scroll: Option<Instant>,
     last_click_time: Option<Instant>,
     click_count: u8,
@@ -2040,6 +2102,8 @@ impl PointerHandler for AppState {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_inside = false;
                     self.current_cursor = None;
+                    self.scroll_accum_x.reset();
+                    self.scroll_accum_y.reset();
                 }
                 PointerEventKind::Motion { .. } => {
                     if self.drop_picker.active {
@@ -2325,65 +2389,80 @@ impl PointerHandler for AppState {
                         PointerDrag::None => {}
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
-                    let steps = if vertical.discrete != 0 {
-                        vertical.discrete
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 1 } else { -1 }
-                    } else {
-                        0
-                    };
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => {
+                    let v_steps = self.scroll_accum_y.accumulate(vertical);
+                    let h_steps = self.scroll_accum_x.accumulate(horizontal);
                     if self.drop_picker.active {
-                        if steps < 0 {
+                        if v_steps < 0 {
                             self.drop_picker.move_up();
                             self.term.borrow_mut().mark_dirty();
-                        } else if steps > 0 {
+                        } else if v_steps > 0 {
                             self.drop_picker.move_down();
                             self.term.borrow_mut().mark_dirty();
                         }
                         continue;
                     }
                     if self.help_overlay.active {
-                        if steps != 0 {
+                        if v_steps != 0 {
                             let max_vis = self.help_max_visible();
-                            self.help_overlay.scroll_by(steps as isize, max_vis);
+                            self.help_overlay.scroll_by(v_steps as isize, max_vis);
                             self.term.borrow_mut().mark_dirty();
                         }
                         continue;
                     }
-                    if steps != 0 {
-                        if self.pointer_drag == PointerDrag::Selecting {
+                    if self.pointer_drag == PointerDrag::Selecting {
+                        if v_steps != 0 {
                             let (col, row) = self.pixel_to_cell(self.pointer_x, self.pointer_y);
                             let mut t = self.term.borrow_mut();
-                            t.scroll_delta((steps as isize) * 3);
+                            t.scroll_delta((v_steps as isize) * 3);
                             t.update_selection(col, row);
-                        } else {
-                            let tracking = self.term.borrow().mouse_tracking_enabled();
-                            if tracking && !self.modifiers.shift {
-                                let btn = if steps < 0 {
+                        }
+                        continue;
+                    }
+
+                    let tracking = self.term.borrow().mouse_tracking_enabled();
+                    if tracking && !self.modifiers.shift {
+                        let axes = [
+                            (
+                                v_steps,
+                                if v_steps < 0 {
                                     vt_mouse::Button::Four
                                 } else {
                                     vt_mouse::Button::Five
-                                };
-                                for _ in 0..steps.unsigned_abs() {
-                                    let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
-                                        action: vt_mouse::Action::Press,
-                                        button: Some(btn),
-                                        mods: self.modifiers,
-                                        x_px: px,
-                                        y_px: py,
-                                        screen_w: phys_w,
-                                        screen_h: phys_h,
-                                        pad_x,
-                                        pad_y,
-                                        any_button_pressed: any_pressed,
-                                    });
-                                    self.send_to_pty(&bytes);
-                                }
-                            } else {
-                                self.term.borrow_mut().scroll_delta((steps as isize) * 3);
+                                },
+                            ),
+                            (
+                                h_steps,
+                                if h_steps < 0 {
+                                    vt_mouse::Button::Six
+                                } else {
+                                    vt_mouse::Button::Seven
+                                },
+                            ),
+                        ];
+                        for (steps, btn) in axes {
+                            for _ in 0..steps.unsigned_abs().min(32) {
+                                let bytes = self.term.borrow_mut().encode_mouse(MouseInput {
+                                    action: vt_mouse::Action::Press,
+                                    button: Some(btn),
+                                    mods: self.modifiers,
+                                    x_px: px,
+                                    y_px: py,
+                                    screen_w: phys_w,
+                                    screen_h: phys_h,
+                                    pad_x,
+                                    pad_y,
+                                    any_button_pressed: any_pressed,
+                                });
+                                self.send_to_pty(&bytes);
                             }
                         }
+                    } else if v_steps != 0 {
+                        self.term.borrow_mut().scroll_delta((v_steps as isize) * 3);
                     }
                 }
             }
@@ -2765,5 +2844,74 @@ fn keysym_to_vt_key(sym: Keysym) -> vt_key::Key {
         Keysym::period | Keysym::greater => Key::Period,
         Keysym::slash | Keysym::question => Key::Slash,
         _ => Key::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay_client_toolkit::seat::pointer::AxisScroll;
+
+    use super::ScrollAccumulator;
+
+    fn axis(discrete: i32, value120: i32, absolute: f64, stop: bool) -> AxisScroll {
+        AxisScroll {
+            absolute,
+            discrete,
+            value120,
+            relative_direction: None,
+            stop,
+        }
+    }
+
+    #[test]
+    fn discrete_wheel_steps_pass_through_and_clear_remainder() {
+        let mut acc = ScrollAccumulator::default();
+        assert_eq!(acc.accumulate(axis(0, 0, 10.0, false)), 0);
+        assert_eq!(acc.accumulate(axis(-2, 0, -30.0, false)), -2);
+        // Prior +10.0 remainder was cleared by the discrete tick.
+        assert_eq!(acc.accumulate(axis(0, 0, 6.0, false)), 0);
+    }
+
+    #[test]
+    fn high_res_value120_wheel_ticks_accumulate_to_detents() {
+        let mut acc = ScrollAccumulator::default();
+        // 4 fractional ticks of 30 -> 1 full detent (120).
+        assert_eq!(acc.accumulate(axis(0, 30, 3.75, false)), 0);
+        assert_eq!(acc.accumulate(axis(0, 30, 3.75, false)), 0);
+        assert_eq!(acc.accumulate(axis(0, 30, 3.75, false)), 0);
+        assert_eq!(acc.accumulate(axis(0, 30, 3.75, false)), 1);
+        // Standard single detent (-120) emits immediately.
+        assert_eq!(acc.accumulate(axis(0, -120, -15.0, false)), -1);
+    }
+
+    #[test]
+    fn continuous_touchpad_deltas_accumulate_and_retain_remainder() {
+        let mut acc = ScrollAccumulator::default();
+        // Two-finger swipe left (negative deltas) across several frames.
+        assert_eq!(acc.accumulate(axis(0, 0, -4.0, false)), 0);
+        assert_eq!(acc.accumulate(axis(0, 0, -6.0, false)), 0);
+        assert_eq!(acc.accumulate(axis(0, 0, -8.0, false)), -1); // -18.0 -> -1 step, -3.0 left
+        assert_eq!(acc.accumulate(axis(0, 0, -12.0, false)), -1); // -15.0 -> -1 step, 0.0 left
+        // Large fast flick emits multiple steps at once.
+        assert_eq!(acc.accumulate(axis(0, 0, 35.0, false)), 2); // +35.0 -> +2 steps, +5.0 left
+        assert_eq!(acc.accumulate(axis(0, 0, 10.0, false)), 1); // +15.0 -> +1 step, 0.0 left
+    }
+
+    #[test]
+    fn stop_and_direction_reversal_reset_stale_remainder() {
+        let mut acc = ScrollAccumulator::default();
+        assert_eq!(acc.accumulate(axis(0, 0, 14.0, false)), 0);
+        assert_eq!(acc.accumulate(axis(0, 0, 0.0, true)), 0);
+        // After stop, 5.0 alone should not trigger a step.
+        assert_eq!(acc.accumulate(axis(0, 0, 5.0, false)), 0);
+
+        // Direction flip clears opposite-sign remainder so reverse swipe starts fresh.
+        assert_eq!(acc.accumulate(axis(0, 0, 9.0, false)), 0); // +14.0
+        assert_eq!(acc.accumulate(axis(0, 0, -15.0, false)), -1); // flips to -15.0 -> immediate -1
+
+        // Explicit reset (pointer leave) clears remainder.
+        assert_eq!(acc.accumulate(axis(0, 0, 14.0, false)), 0);
+        acc.reset();
+        assert_eq!(acc.accumulate(axis(0, 0, 5.0, false)), 0);
     }
 }

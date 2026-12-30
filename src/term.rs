@@ -1728,6 +1728,45 @@ mod tests {
     }
 
     #[test]
+    fn encodes_sgr_vertical_and_horizontal_scroll_buttons() {
+        let colors = ColorConfig::default();
+        let mut term = Term::new(80, 24, 10, 20, &colors, CursorShape::Block, 1024 * 1024)
+            .expect("terminal init");
+
+        // Normal mouse tracking (1000) + SGR format (1006), matching `fex` / crossterm.
+        term.write_vt(b"\x1b[?1000h\x1b[?1006h");
+        assert!(term.mouse_tracking_enabled());
+
+        let encode_scroll = |term: &mut Term, button: mouse::Button, mods: KeyMods| {
+            term.encode_mouse(MouseInput {
+                action: mouse::Action::Press,
+                button: Some(button),
+                mods,
+                x_px: 15.0,
+                y_px: 30.0,
+                screen_w: 800,
+                screen_h: 480,
+                pad_x: 0,
+                pad_y: 0,
+                any_button_pressed: false,
+            })
+        };
+
+        assert_eq!(encode_scroll(&mut term, mouse::Button::Four, KeyMods::default()), b"\x1b[<64;2;2M");
+        assert_eq!(encode_scroll(&mut term, mouse::Button::Five, KeyMods::default()), b"\x1b[<65;2;2M");
+        assert_eq!(encode_scroll(&mut term, mouse::Button::Six, KeyMods::default()), b"\x1b[<66;2;2M");
+        // Repeated wheel press at the same cell must not be deduplicated by `track_last_cell`.
+        assert_eq!(encode_scroll(&mut term, mouse::Button::Six, KeyMods::default()), b"\x1b[<66;2;2M");
+        assert_eq!(encode_scroll(&mut term, mouse::Button::Seven, KeyMods::default()), b"\x1b[<67;2;2M");
+
+        let ctrl = KeyMods {
+            ctrl: true,
+            ..KeyMods::default()
+        };
+        assert_eq!(encode_scroll(&mut term, mouse::Button::Six, ctrl), b"\x1b[<82;2;2M");
+    }
+
+    #[test]
     fn selects_normal_and_rectangular_text_on_alt_screen() {
         let colors = ColorConfig::default();
         let mut term = Term::new(40, 10, 8, 16, &colors, CursorShape::Block, 1024 * 1024)
