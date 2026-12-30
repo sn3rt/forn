@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1529,20 +1528,10 @@ impl AppState {
         let Ok(text) = self.term.borrow().full_scrollback_text() else {
             return;
         };
-        let tmp_path = std::env::temp_dir().join(format!("forn-scrollback-{}.txt", std::process::id()));
-        if fs::write(&tmp_path, text).is_err() {
-            return;
+        match crate::scrollback::open(text) {
+            Ok(()) => self.show_toast("Opened scrollback in $EDITOR"),
+            Err(err) => self.show_toast(format!("Cannot open scrollback: {err}")),
         }
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".to_string());
-        let exe = std::env::current_exe().unwrap_or_else(|_| "forn".into());
-        let _ = Command::new(exe)
-            .arg("-e")
-            .arg(editor)
-            .arg(&tmp_path)
-            .spawn();
-        self.show_toast("Opened scrollback in $EDITOR");
     }
 
     fn execute_action(&mut self, action: Action) {

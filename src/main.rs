@@ -7,6 +7,7 @@ mod lua;
 mod portal;
 mod pty;
 mod render;
+mod scrollback;
 mod term;
 mod wayland;
 
@@ -21,6 +22,7 @@ struct CliArgs {
     config: Option<PathBuf>,
     no_plugins: bool,
     check_config: bool,
+    edit_scrollback: bool,
     title: Option<String>,
     app_id: Option<String>,
     working_directory: Option<PathBuf>,
@@ -54,6 +56,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "--noplugin" | "--no-plugins" => {
                 parsed.no_plugins = true;
             }
+            "--edit-scrollback" => parsed.edit_scrollback = true,
             "--check-config" => {
                 parsed.check_config = true;
             }
@@ -146,7 +149,7 @@ impl CliArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(Some(c)) => c,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -176,6 +179,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Keep ownership in the editor window even if the original terminal exits.
+    let _scrollback = if cli.edit_scrollback {
+        match scrollback::prepare(std::io::stdin().lock(), &mut cli.command) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                eprintln!("forn: cannot prepare scrollback: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     cli.apply(&mut config);
     lua_host.update_live_snapshot(|s| s.title = config.window.title.clone());
 
