@@ -20,7 +20,7 @@ use smithay_client_toolkit::data_device_manager::data_source::{CopyPasteSource, 
 use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
-use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers, RepeatInfo};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keymap, Keysym, Modifiers, RepeatInfo};
 use smithay_client_toolkit::seat::pointer::{
     AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind,
     PointerHandler, ThemeSpec, ThemedPointer,
@@ -47,6 +47,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use xkbcommon::xkb;
 
 use crate::config::{Action, Config, DropPickerMode, KeyCombo, KeyMods, LayerAnchor};
 use crate::font::FontAtlas;
@@ -65,6 +66,9 @@ const DOUBLE_CLICK_MS: u128 = 350;
 const TOAST_DURATION: Duration = Duration::from_millis(1600);
 const SYNC_OUTPUT_MAX_WAIT: Duration = Duration::from_millis(33);
 const PTY_READ_BUDGET_BYTES: usize = 256 * 1024;
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+/// Leave the cursor solid after this long without input or movement, so an idle window sleeps.
+const CURSOR_BLINK_STOP_AFTER: Duration = Duration::from_secs(15);
 
 enum PipeResult {
     Clipboard(String),
@@ -333,6 +337,12 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         )
         .map_err(|e| format!("failed to initialize libghostty-vt: {e:?}"))?,
     ));
+    {
+        let mut t = term.borrow_mut();
+        t.set_default_cursor(config.cursor.style, config.cursor.blink);
+        t.set_scrollback(config.scrollback)
+            .map_err(|e| format!("failed to set scrollback limit: {e:?}"))?;
+    }
 
     let ipc_server = if config.ipc.enabled {
         match IpcServer::bind_default() {
@@ -451,6 +461,8 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         pointer_inside: false,
         current_cursor: None,
         modifiers: KeyMods::default(),
+        keymap: None,
+        keyboard_layout: 0,
         last_serial: 0,
         focused: true,
         configured: false,
@@ -473,6 +485,9 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         start_time,
         last_bell_time: None,
         bell_timeline: None,
+        cursor_blink_start: start_time,
+        cursor_blinked_off: false,
+        next_image_frame_ms: None,
         sync_output_since: None,
         progress: None,
         hint_mode: HintMode::default(),
@@ -509,6 +524,8 @@ pub fn run(mut lua_host: LuaHost, config: Config) -> Result<(), String> {
         state.process_live_commands();
         state.tick_drag_scroll();
         state.tick_timelines();
+        state.tick_cursor_blink();
+        state.tick_image_animations();
         state.maybe_render();
     }
 
@@ -556,6 +573,8 @@ struct AppState {
     pointer_inside: bool,
     current_cursor: Option<CursorIcon>,
     modifiers: KeyMods,
+    keymap: Option<xkb::Keymap>,
+    keyboard_layout: u32,
     last_serial: u32,
     focused: bool,
     configured: bool,
@@ -578,6 +597,11 @@ struct AppState {
     start_time: Instant,
     last_bell_time: Option<Instant>,
     bell_timeline: Option<Timeline>,
+    /// Start of the current cursor blink cycle; restarted by key presses and cursor movement.
+    cursor_blink_start: Instant,
+    cursor_blinked_off: bool,
+    /// When the next Kitty image animation frame is due, in ms since `start_time`.
+    next_image_frame_ms: Option<u64>,
     sync_output_since: Option<Instant>,
     progress: Option<ProgressInfo>,
     hint_mode: HintMode,
@@ -770,6 +794,32 @@ impl AppState {
         }
     }
 
+    /// `(hidden, time until the next change)` for the cursor blink at `now`.
+    fn cursor_blink_phase(&self, now: Instant) -> (bool, Option<Duration>) {
+        let blinking = self.focused && self.frame_data.cursor.is_some_and(|c| c.blinking);
+        if !blinking {
+            return (false, None);
+        }
+        blink_phase(now.saturating_duration_since(self.cursor_blink_start))
+    }
+
+    fn restart_cursor_blink(&mut self) {
+        self.cursor_blink_start = Instant::now();
+    }
+
+    fn tick_cursor_blink(&mut self) {
+        let (off, _) = self.cursor_blink_phase(Instant::now());
+        if off != self.cursor_blinked_off {
+            self.cursor_blinked_off = off;
+            self.term.borrow_mut().mark_dirty();
+        }
+    }
+
+    fn tick_image_animations(&mut self) {
+        let now_ms = self.start_time.elapsed().as_millis() as u64;
+        self.next_image_frame_ms = self.term.borrow_mut().tick_image_animations(now_ms);
+    }
+
     fn needs_animation_tick(&self, now: Instant) -> bool {
         if matches!(
             self.progress,
@@ -899,7 +949,12 @@ impl AppState {
             let rem = wake_at.saturating_duration_since(now);
             timeout = Some(rem.max(Duration::from_millis(1)));
         }
-        timeout
+        let image_frame = self.next_image_frame_ms.map(|due_ms| {
+            let now_ms = now.saturating_duration_since(self.start_time).as_millis() as u64;
+            Duration::from_millis(due_ms.saturating_sub(now_ms).max(1))
+        });
+        let (_, blink) = self.cursor_blink_phase(now);
+        [timeout, image_frame, blink].into_iter().flatten().min()
     }
 
     fn physical_size(&self) -> (u32, u32) {
@@ -1062,7 +1117,8 @@ impl AppState {
                 self.config = new_cfg;
                 let mut t = self.term.borrow_mut();
                 let _ = t.apply_colors(&self.config.colors);
-                t.set_default_cursor(self.config.cursor.style);
+                t.set_default_cursor(self.config.cursor.style, self.config.cursor.blink);
+                let _ = t.set_scrollback(self.config.scrollback);
                 drop(t);
                 self.reconfigure_font_and_grid();
                 self.show_toast("Reloaded config");
@@ -1174,6 +1230,7 @@ impl AppState {
         if self.needs_animation_tick(now) {
             self.term.borrow_mut().mark_dirty();
         }
+        let old_cursor = self.frame_data.cursor.map(|c| (c.col, c.row));
         let dirty = match self
             .term
             .borrow_mut()
@@ -1185,6 +1242,10 @@ impl AppState {
         if !dirty {
             return;
         }
+        if self.frame_data.cursor.map(|c| (c.col, c.row)) != old_cursor {
+            self.restart_cursor_blink();
+        }
+        self.cursor_blinked_off = self.cursor_blink_phase(now).0;
 
         let hud_pills = self.build_hud_pills(now);
         let visible_hints = self.hint_mode.visible_hints();
@@ -1217,6 +1278,7 @@ impl AppState {
             bell_intensity,
             time_secs,
             bell_age_secs,
+            cursor_blinked_off: self.cursor_blinked_off,
         };
 
         // Queue `wl_surface.frame` right before `queue.present()` so Vulkan WSI's
@@ -1719,6 +1781,10 @@ impl AppState {
             return;
         }
 
+        if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
+            self.restart_cursor_blink();
+        }
+
         let key_name = keysym_to_name(event.keysym);
 
         if matches!(action, vt_key::Action::Press | vt_key::Action::Repeat) {
@@ -1754,7 +1820,12 @@ impl AppState {
         }
 
         let vt_k = keysym_to_vt_key(event.keysym);
-        let unshifted = event.keysym.key_char();
+        let unshifted = unshifted_char(
+            self.keymap.as_ref(),
+            self.keyboard_layout,
+            event.raw_code,
+            event.keysym,
+        );
         let encoded = self.term.borrow_mut().encode_key(
             vt_k,
             self.modifiers,
@@ -1983,6 +2054,7 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
     ) {
         self.last_serial = serial;
         self.focused = true;
+        self.restart_cursor_blink();
         let bytes = {
             let mut t = self.term.borrow_mut();
             t.mark_dirty();
@@ -2053,9 +2125,10 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
         serial: u32,
         modifiers: Modifiers,
         _raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
-        _layout: u32,
+        layout: u32,
     ) {
         self.last_serial = serial;
+        self.keyboard_layout = layout;
         self.modifiers = KeyMods {
             ctrl: modifiers.ctrl,
             alt: modifiers.alt,
@@ -2063,6 +2136,21 @@ impl smithay_client_toolkit::seat::keyboard::KeyboardHandler for AppState {
             super_key: modifiers.logo,
         };
         self.update_cursor(false);
+    }
+
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        keymap: Keymap<'_>,
+    ) {
+        self.keymap = xkb::Keymap::new_from_string(
+            &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+            keymap.as_string(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        );
     }
 
     fn update_repeat_info(
@@ -2706,6 +2794,35 @@ delegate_dispatch2!(AppState);
 
 // --------------------------------------------------- XKB -> Key name & VT key
 
+/// `(hidden, time until the next change)` for a blinking cursor `elapsed` into its cycle.
+fn blink_phase(elapsed: Duration) -> (bool, Option<Duration>) {
+    if elapsed >= CURSOR_BLINK_STOP_AFTER {
+        return (false, None);
+    }
+    let interval = CURSOR_BLINK_INTERVAL.as_millis();
+    let ms = elapsed.as_millis();
+    let remaining = (interval - ms % interval) as u64;
+    ((ms / interval) % 2 == 1, Some(Duration::from_millis(remaining)))
+}
+
+/// The character a key types without Shift, Caps Lock or AltGr in the active layout, as the
+/// Kitty keyboard protocol wants (`a` for Ctrl+Shift+A, `1` for Shift+1 on a US layout).
+fn unshifted_char(
+    keymap: Option<&xkb::Keymap>,
+    layout: u32,
+    raw_code: u32,
+    keysym: Keysym,
+) -> Option<char> {
+    // XKB keycodes are evdev codes offset by 8.
+    keymap
+        .and_then(|km| {
+            km.key_get_syms_by_level(xkb::Keycode::new(raw_code + 8), layout, 0)
+                .first()
+                .and_then(|sym| sym.key_char())
+        })
+        .or_else(|| keysym.key_char().map(|c| c.to_ascii_lowercase()))
+}
+
 fn is_modifier_keysym(sym: Keysym) -> bool {
     matches!(
         sym,
@@ -2851,7 +2968,7 @@ fn keysym_to_vt_key(sym: Keysym) -> vt_key::Key {
 mod tests {
     use smithay_client_toolkit::seat::pointer::AxisScroll;
 
-    use super::ScrollAccumulator;
+    use super::*;
 
     fn axis(discrete: i32, value120: i32, absolute: f64, stop: bool) -> AxisScroll {
         AxisScroll {
@@ -2913,5 +3030,40 @@ mod tests {
         assert_eq!(acc.accumulate(axis(0, 0, 14.0, false)), 0);
         acc.reset();
         assert_eq!(acc.accumulate(axis(0, 0, 5.0, false)), 0);
+    }
+
+    #[test]
+    fn unshifted_char_follows_layout_and_falls_back_without_keymap() {
+        let keymap = |layout: &str| {
+            xkb::Keymap::new_from_names(
+                &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+                "",
+                "",
+                layout,
+                "",
+                None,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .expect("compile keymap")
+        };
+        const EVDEV_1: u32 = 2;
+        const EVDEV_Q: u32 = 16;
+        const EVDEV_KP7: u32 = 71;
+        let us = keymap("us");
+        assert_eq!(unshifted_char(Some(&us), 0, EVDEV_Q, Keysym::Q), Some('q'));
+        assert_eq!(unshifted_char(Some(&us), 0, EVDEV_1, Keysym::exclam), Some('1'));
+        assert_eq!(unshifted_char(Some(&us), 0, EVDEV_KP7, Keysym::KP_7), Some('7'));
+        let fr = keymap("fr");
+        assert_eq!(unshifted_char(Some(&fr), 0, EVDEV_1, Keysym::_1), Some('&'));
+        assert_eq!(unshifted_char(None, 0, EVDEV_Q, Keysym::Q), Some('q'));
+    }
+
+    #[test]
+    fn cursor_blink_alternates_then_stays_solid() {
+        let ms = Duration::from_millis;
+        assert_eq!(blink_phase(ms(0)), (false, Some(ms(500))));
+        assert_eq!(blink_phase(ms(700)), (true, Some(ms(300))));
+        assert_eq!(blink_phase(ms(1000)), (false, Some(ms(500))));
+        assert_eq!(blink_phase(CURSOR_BLINK_STOP_AFTER), (false, None));
     }
 }

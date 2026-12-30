@@ -20,6 +20,7 @@ smithay-client-toolkit = { version = "0.21", features = ["calloop", "system", "x
 swash = "0.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+xkbcommon = { version = "0.8", features = ["wayland"] }
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
 
 [profile.release]

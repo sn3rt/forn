@@ -185,6 +185,8 @@ pub struct FrameOverlays<'a> {
     pub bell_intensity: f32,
     pub time_secs: f32,
     pub bell_age_secs: f32,
+    /// `true` during the "off" half of a cursor blink.
+    pub cursor_blinked_off: bool,
 }
 
 /// Hit-test result for the centered GPU drop-action picker modal.
@@ -1124,8 +1126,24 @@ impl Renderer {
         let mut run_texts: Vec<String> = Vec::new();
         let mut run_widths: Vec<u8> = Vec::new();
 
+        // The cell under a solid block cursor is drawn as its own run so its glyph and
+        // decorations can be recolored with `cursor_text` once the cursor position is known.
+        let block_cursor = frame
+            .cursor
+            .filter(|c| c.shape == CursorShape::Block && !c.hollow)
+            .map(|c| (c.col, c.row));
+        let mut cursor_width_cells: u8 = 1;
+        let mut cursor_run_open = false;
+        let mut cursor_glyphs = 0..0;
+        let mut cursor_decorations = 0..0;
+
         while i < cells_len {
             let cell = &frame.cells[i];
+            if cursor_run_open {
+                cursor_glyphs.end = self.glyph_buf.cpu.len();
+                cursor_decorations.end = self.fg_buf.cpu.len();
+                cursor_run_open = false;
+            }
             if cell.flags.wide_spacer {
                 i += 1;
                 continue;
@@ -1134,6 +1152,13 @@ impl Renderer {
             let x = pad_x + cell.col as f32 * cw;
             let y = pad_y + cell.row as f32 * ch;
             let cell_span = cw * cell.width_cells as f32;
+            let under_cursor = block_cursor == Some((cell.col, cell.row));
+            if under_cursor {
+                cursor_width_cells = cell.width_cells;
+                cursor_run_open = true;
+                cursor_glyphs = self.glyph_buf.cpu.len()..self.glyph_buf.cpu.len();
+                cursor_decorations = self.fg_buf.cpu.len()..self.fg_buf.cpu.len();
+            }
 
             if cell.selected {
                 push_bg_rect(&mut self.bg_buf, x, y, cell_span, ch, colors.selection_bg.to_f32_rgba(1.0));
@@ -1214,7 +1239,7 @@ impl Renderer {
             let mut run_cell_count: usize = 1;
             let mut j = i + 1;
 
-            if ligatures {
+            if ligatures && !under_cursor {
                 while j < cells_len {
                     let c2 = &frame.cells[j];
                     if c2.flags.wide_spacer {
@@ -1235,6 +1260,7 @@ impl Renderer {
                         && c2_fg == fg_rgb
                         && !c2.text.is_empty()
                         && !c2_box
+                        && block_cursor != Some((c2.col, c2.row))
                     {
                         let x2 = pad_x + c2.col as f32 * cw;
                         let span2 = cw * c2.width_cells as f32;
@@ -1334,6 +1360,10 @@ impl Renderer {
 
             i = j;
         }
+        if cursor_run_open {
+            cursor_glyphs.end = self.glyph_buf.cpu.len();
+            cursor_decorations.end = self.fg_buf.cpu.len();
+        }
 
         // 2. Scrollback search highlights (Phase 1)
         for sh in &frame.search_highlights {
@@ -1398,6 +1428,22 @@ impl Renderer {
 
             let cur_color = colors.cursor.to_f32_rgba(0.85);
             match (cur.shape, cur.hollow) {
+                _ if overlays.cursor_blinked_off => {}
+                (CursorShape::Block, false) if self.cursor_spring_settled => {
+                    // At rest: draw the block behind the text and recolor what it covers.
+                    self.bg_buf.push(RectInstance {
+                        pos: [cx, cy],
+                        size: [cw * cursor_width_cells as f32, ch],
+                        color: colors.cursor.to_f32_rgba(1.0),
+                    });
+                    let text = colors.cursor_text;
+                    for g in &mut self.glyph_buf.cpu[cursor_glyphs] {
+                        g.color = text.to_f32_rgba(g.color[3]);
+                    }
+                    for r in &mut self.fg_buf.cpu[cursor_decorations] {
+                        r.color = text.to_f32_rgba(r.color[3]);
+                    }
+                }
                 (CursorShape::Block, false) => {
                     if animate_cursor
                         && overlays.animations.cursor.smear

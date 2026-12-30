@@ -316,6 +316,8 @@ pub struct RenderCursor {
     pub row: u16,
     pub shape: CursorShape,
     pub hollow: bool,
+    /// Blink requested by the config default or the running program (DECSCUSR / mode 12).
+    pub blinking: bool,
 }
 
 /// Extracted frame snapshot ready for the wgpu renderer (reused across frames).
@@ -493,6 +495,7 @@ impl Term {
             search_total: 0,
         };
         term.apply_colors(colors)?;
+        term.set_default_cursor(default_cursor, false);
         Ok(term)
     }
 
@@ -504,9 +507,40 @@ impl Term {
         self.rows
     }
 
-    pub fn set_default_cursor(&mut self, shape: CursorShape) {
+    /// Set the cursor used until a program picks its own via DECSCUSR (and after `CSI 0 q`).
+    pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
         self.default_cursor = shape;
+        let style = match shape {
+            CursorShape::Block => CursorStyle::Block,
+            CursorShape::Bar => CursorStyle::Bar,
+            CursorShape::Underline => CursorStyle::Underline,
+        };
+        let _ = self.terminal.set_default_cursor_style(Some(style));
+        let _ = self.terminal.set_default_cursor_blink(Some(blink));
         self.dirty_force = true;
+    }
+
+    /// Limit scrollback history to about `lines` rows (`0` disables it).
+    pub fn set_scrollback(&mut self, lines: usize) -> Result<(), VtError> {
+        // The engine also has a byte limit, only ~10 KB by default, and whichever limit is
+        // hit first wins. Lift it so the configured line count is what counts.
+        let max_bytes = if lines == 0 { 0 } else { usize::MAX };
+        self.terminal
+            .set_scrollback_max_lines(Some(lines))?
+            .set_scrollback_max_bytes(Some(max_bytes))?;
+        self.dirty_force = true;
+        Ok(())
+    }
+
+    /// Advance playing Kitty image animations. Returns when the next frame is due, on the
+    /// same millisecond clock as `now_ms`, or `None` when nothing is playing.
+    pub fn tick_image_animations(&mut self, now_ms: u64) -> Option<u64> {
+        self.terminal
+            .kitty_graphics()
+            .ok()?
+            .tick_animation(now_ms)
+            .ok()
+            .flatten()
     }
 
     pub fn apply_colors(&mut self, colors: &ColorConfig) -> Result<(), VtError> {
@@ -1199,7 +1233,7 @@ impl Term {
                     CursorStyle::Bar => (CursorShape::Bar, false),
                     CursorStyle::Underline => (CursorShape::Underline, false),
                     CursorStyle::BlockHollow => (CursorShape::Block, true),
-                    CursorStyle::Block => (self.default_cursor, !focused),
+                    CursorStyle::Block => (CursorShape::Block, !focused),
                     _ => (self.default_cursor, !focused),
                 };
                 RenderCursor {
@@ -1207,6 +1241,7 @@ impl Term {
                     row: vp.y,
                     shape,
                     hollow,
+                    blinking: vt_cursor.blinking,
                 }
             })
         } else {
@@ -1866,5 +1901,79 @@ mod tests {
         assert_eq!(frame.new_image_pixels.len(), 1);
         assert_eq!(frame.new_image_pixels[0].image_id, 1);
         assert_eq!(frame.new_image_pixels[0].rgba, vec![0, 255, 0, 255]);
+    }
+
+    fn test_term(cursor: CursorShape) -> Term {
+        Term::new(40, 10, 9, 18, &ColorConfig::default(), cursor, 1 << 20).unwrap()
+    }
+
+    #[test]
+    fn scrollback_limit_follows_configured_line_count() {
+        let mut term = test_term(CursorShape::Block);
+        let fill = |term: &mut Term| {
+            for i in 0..20_000 {
+                term.write_vt(format!("line {i}\r\n").as_bytes());
+            }
+            term.terminal.scrollback_rows().unwrap()
+        };
+        term.set_scrollback(10_000).unwrap();
+        let rows = fill(&mut term);
+        // History is pruned a whole page (a few hundred rows) at a time.
+        assert!((9_000..=11_000).contains(&rows), "kept {rows} rows");
+
+        term.set_scrollback(0).unwrap();
+        assert_eq!(fill(&mut term), 0);
+    }
+
+    #[test]
+    fn program_cursor_style_overrides_configured_default() {
+        let mut term = test_term(CursorShape::Bar);
+        let cursor = |term: &mut Term| {
+            term.mark_dirty();
+            let c = term.extract_frame(true).unwrap().unwrap().cursor.unwrap();
+            (c.shape, c.blinking)
+        };
+        assert_eq!(cursor(&mut term), (CursorShape::Bar, false));
+        term.write_vt(b"\x1b[2 q");
+        assert_eq!(cursor(&mut term), (CursorShape::Block, false));
+        // A config reload must not override the program's choice.
+        term.set_default_cursor(CursorShape::Underline, true);
+        assert_eq!(cursor(&mut term), (CursorShape::Block, false));
+        term.write_vt(b"\x1b[0 q");
+        assert_eq!(cursor(&mut term), (CursorShape::Underline, true));
+        // With no program override, a reload applies straight away.
+        term.set_default_cursor(CursorShape::Bar, false);
+        assert_eq!(cursor(&mut term), (CursorShape::Bar, false));
+    }
+
+    #[test]
+    fn kitty_image_animation_advances_and_reuploads_frames() {
+        let mut term = test_term(CursorShape::Block);
+        // 1x1 RGBA: red root frame, blue second frame, 100 ms gaps, looping.
+        term.write_vt(b"\x1b_Ga=T,i=5,f=32,s=1,v=1,q=2;/wAA/w==\x1b\\");
+        term.write_vt(b"\x1b_Ga=f,i=5,f=32,s=1,v=1,z=100,q=2;AAD//w==\x1b\\");
+        term.write_vt(b"\x1b_Ga=a,i=5,r=1,z=100,q=2\x1b\\");
+        term.write_vt(b"\x1b_Ga=a,i=5,s=3,v=1,q=2\x1b\\");
+
+        let due = term.tick_image_animations(1_000).expect("animation is playing");
+        let first = term.extract_frame(true).unwrap().unwrap();
+        assert_eq!(first.new_image_pixels[0].rgba, [255, 0, 0, 255]);
+        assert!(due > 1_000);
+
+        assert!(term.tick_image_animations(due).is_some());
+        let second = term.extract_frame(true).unwrap().expect("new frame is drawn");
+        assert_eq!(second.new_image_pixels[0].rgba, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn unshifted_codepoint_only_changes_kitty_protocol_encoding() {
+        let mut term = test_term(CursorShape::Block);
+        let mods = KeyMods { ctrl: true, shift: true, ..Default::default() };
+        let encode = |term: &mut Term, cp| {
+            term.encode_key(key::Key::A, mods, None, Some(cp), key::Action::Press)
+        };
+        assert_eq!(encode(&mut term, 'a'), encode(&mut term, 'A'));
+        term.write_vt(b"\x1b[>1u");
+        assert_eq!(encode(&mut term, 'a'), b"\x1b[97;6u");
     }
 }
